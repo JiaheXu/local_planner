@@ -25,7 +25,7 @@ class PoseMpc {
   }
   static double xy_cap(double distance) {return distance<=.03 ? 0. : std::min(.1,.6*distance);}
   static double yaw_cap(double distance,double error) {
-    return std::abs(error)<=.05 ? 0. : std::min({.1,.03+.07*std::min(distance/.3,1.),.8*std::abs(error)});
+    return std::abs(error)<=.05 ? 0. : std::min({.15,.045+.105*std::min(distance/.3,1.),1.2*std::abs(error)});
   }
   PoseMpcResult solve(const Point& goal,double goal_yaw,const Point& previous,double previous_yaw,
                       const Points& reference={}) {
@@ -34,7 +34,7 @@ class PoseMpc {
     auto elapsed=[&]() {return std::chrono::duration<double>(Clock::now()-start).count();};
     auto fail=[&](const std::string& error) {PoseMpcResult r;r.error=error;r.solve_ms=1000.*elapsed();return r;};
     if(!goal.allFinite() || goal.norm()>10. || !previous.allFinite() || previous.lpNorm<1>()>.100001
-       || !std::isfinite(goal_yaw) || !std::isfinite(previous_yaw) || std::abs(previous_yaw)>.100001
+       || !std::isfinite(goal_yaw) || !std::isfinite(previous_yaw) || std::abs(previous_yaw)>.150001
        || !std::isfinite(deadline_) || deadline_<=0.)return fail("invalid pose MPC input");
     if(!reference.empty() && reference.size()!=horizon)return fail("invalid pose reference horizon");
     for(const auto& p:reference)
@@ -116,7 +116,7 @@ class PoseMpc {
       // Remove numerical overshoot at hard speed boundaries.
       const double l1=control.head<2>().lpNorm<1>();
       if(l1>.1)control.head<2>()*=.1/l1;
-      control.z()=std::max(-.1,std::min(.1,control.z()));
+      control.z()=std::max(-.15,std::min(.15,control.z()));
       result.controls.push_back(control);p=step(p,control);result.poses.push_back(p);
     }
     if(elapsed()>deadline_)return fail("pose MPC deadline exceeded");

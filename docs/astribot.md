@@ -192,7 +192,7 @@ Normal Python MPC stays in `drive` while translating forward, backward or sidewa
 and aligning the RViz goal yaw simultaneously. Both map-position error <=0.03 m
 and wrapped yaw error <=0.05 rad are required for completion. Translation speed
 is limited to min(0.1, 0.6 * distance_m) m/s, with zero inside 3 cm; yaw correction
-continues at up to 0.1 rad/s. Cached MPC velocities are rotated from their request
+continues at up to 0.15 rad/s in joint pose MPC. Cached MPC velocities are rotated from their request
 chassis frame into the current chassis frame. Crossing the position tolerance
 does not switch phases or discard the optimizer result. The bounded reverse-test
 mode retains its original heading and distance behavior.
@@ -228,10 +228,13 @@ Its speed bound is `|vx| + |vy| <= 0.1 m/s`; diagonal speed is therefore lower.
 Component acceleration is at most 0.14 m/s². The library follower remains at
 0.05 m/s. The owner independently applies its final velocity/acceleration limits.
 
-Joint pose mode retains the 0.1 rad/s angular ceiling and adds a 0.2 rad/s²
+Joint pose mode uses a 0.15 rad/s angular ceiling and a 0.2 rad/s²
 optimizer angular acceleration bound. Both optimizer and dispatch reduce XY speed
 to `min(0.1, 0.6*distance_m)`. Angular speed is capped at
-`min(0.1, 0.03+0.07*min(distance_m/0.3,1), 0.8*abs(wrapped_yaw_error))` rad/s.
+`min(0.15, 0.045+0.105*min(distance_m/0.3,1), 1.2*abs(wrapped_yaw_error))` rad/s.
+This is a 50% increase in the angular speed envelope; translation and angular
+acceleration limits are unchanged. The Python dispatch limiter preserves its
+doubled envelope inside 3 cm, but never amplifies the solver command.
 Inside 3 cm, translation stops but orientation correction remains possible;
 inside 0.05 rad, rotation stops. Optimizer caps allow bounded braking from the
 previous command. Dispatch enforces terminal caps immediately, and cancellation
@@ -347,11 +350,11 @@ Finite sensor returns with range ≥0.05 m are transformed to chassis coordinate
 Empty/all-invalid clouds are rejected. Retained obstacle heights are 0.03–1.8 m,
 radial distances 0.30–4 m; the inner radius removes nominal chassis self-returns.
 The library path lattice radius is fixed at 0.55 m. Joint XY/yaw MPC uses a
-direct goal reference and post-solve 0.55 m centre clearance, with every
+direct goal reference and post-solve 0.40 m centre clearance, with every
 retained point checked against entire rollout segments and held-Twist arcs.
 The legacy XY-only solver still uses up to 24 nearby separating half-plane
 constraints. A new cloud rechecks cached
-predictions. The actually dispatched MPC command is checked at 0.55 m through
+predictions. The actually dispatched MPC command is checked at 0.40 m through
 the owner's 0.2 s command lifetime, including after acceleration limiting.
 An additional 0.40 m / 2 s commanded-sweep check covers both backends and turns.
 

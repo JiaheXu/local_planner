@@ -58,9 +58,19 @@ def test_obstacle_pose_waiting_does_not_use_proportional_yaw(boundary,previous_y
 def test_collision_check_catches_obstacle_between_prediction_samples():
     from local_planner_core import path_collision_free
     path=np.array([[0.,0.],[.2,0.]])
-    assert not path_collision_free(path,np.array([[.1,.549]]),clearance=.55)
-    assert path_collision_free(path,np.array([[.1,.56]]),clearance=.55)
-    assert not path_collision_free(path,np.array([[np.nan,0.]]),clearance=.55)
+    assert not path_collision_free(path,np.array([[.1,.399]]))
+    assert not path_collision_free(path,np.array([[.1,.400]]))
+    assert path_collision_free(path,np.array([[.1,.401]]))
+    assert not path_collision_free(path,np.array([[np.nan,0.]]))
+
+
+def test_mpc_dispatches_alongside_obstacle_outside_clearance(boundary):
+    from local_planner_node import LocalPlanner
+    state,result,commands=boundary
+    state.points=np.array([[0.,.401]])
+    state.mpc_result(result)
+    LocalPlanner.tick(state)
+    assert commands[-1].linear.x > 0.
 
 
 def test_projected_cloud_preserves_stamp_and_all_xyz_points():

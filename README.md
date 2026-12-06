@@ -19,8 +19,14 @@ Translation slows to at most `0.6 * distance_m` m/s near the goal, then zero
 inside 3 cm; yaw correction continues until the heading tolerance is met.
 The C++ pose MPC jointly optimizes body `vx`, `vy`
 and yaw rate and publishes predicted orientations. Angular speed tapers with
-position and heading error, with a 0.03 rad/s cap at the position target before
-further heading-based reduction. The full planner must be rebuilt on both hosts
+position and heading error. Once position error is within 3 cm, the terminal
+yaw dispatch envelope is doubled (0.045 to 0.09 rad/s at the exact target).
+The MPC angular ceiling is 0.15 rad/s (50% above the previous 0.1 rad/s), and
+its distance/heading speed envelope is also 50% higher. The 0.2 rad/s²
+acceleration limit and 0.05 rad heading tolerance remain; solver commands are
+capped, never multiplied. The solver's own terminal cap still applies (0.045 rad/s
+at the exact target before heading-based reduction). Rebuild the planner on Orin
+after changing these C++ limits. The full planner must be rebuilt on both hosts
 with `bash scripts/build.sh` because `MpcRequest` has new explicit yaw fields.
 This does not require rebuilding the separate goal action interface. Restart the
 manual planner after building; no build step starts a hardware writer.
@@ -48,7 +54,7 @@ not compressed into nearest-return LaserScan bins or the legacy nearest-24 QP.
 The Python pipeline requests direct-goal XY+yaw MPC. It does not load candidate
 paths, select a detour, or pass an intermediate XY reference to the optimizer.
 Obstacle constraints in the optimization are deferred. The existing point cloud
-is used only for post-solve and dispatch collision-stop checks at 0.55 m clearance.
+is used only for post-solve and dispatch collision-stop checks at 0.40 m from the chassis centerline.
 Simultaneous yaw control and near-goal speed reduction remain enabled.
 Full-cloud segment checks validate the actual nonlinear rollout and dispatched
 motion, including changes introduced by smoothing and command limiting.

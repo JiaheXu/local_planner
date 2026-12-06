@@ -8,6 +8,7 @@ import yaml
 from ament_index_python.packages import get_package_share_directory
 
 FRAME = 'astribot_viz_chassis'
+CLOUD_MPC_CLEARANCE_M = 0.40
 
 
 def front_mount():
@@ -119,7 +120,7 @@ def collision_free(vx, wz, points, *, vy=0., clearance=.40, horizon=2.):
     return path_collision_free(centers, points, clearance=clearance+sagitta)
 
 
-def path_collision_free(path, points, *, clearance=.55):
+def path_collision_free(path, points, *, clearance=CLOUD_MPC_CLEARANCE_M):
     """Full-cloud circle clearance along every segment, not just sample centers."""
     path, points = np.asarray(path, dtype=float), np.asarray(points, dtype=float)
     if (path.ndim != 2 or path.shape[1] != 2 or not len(path)

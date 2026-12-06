@@ -2,6 +2,7 @@
 #include "local_planner/pose_mpc.hpp"
 #include <array>
 namespace local_planner {
+constexpr double kCloudMpcClearanceM = 0.40;
 struct CloudPoseMpcResult:PoseMpcResult {bool blocked=false;};
 
 // Direct-goal pose MPC with post-solve cloud collision checks only.
@@ -36,10 +37,10 @@ class CloudObstacleIndex {
     }
     // At |v|<=.1, |w|<=.1, each 10 ms arc deviates from its chord by
     // at most v*w*dt^2/8 = 1.25e-7 m; round outward for numerical error.
-    return clear(path,deadline,.5500002);
+    return clear(path,deadline,kCloudMpcClearanceM + 2e-7);
   }
   // -1 means deadline; 0 collision; 1 clear. Check whole segments, not vertices.
-  int clear(const Points& path,Clock::time_point deadline,double radius=.55) const {
+  int clear(const Points& path,Clock::time_point deadline,double radius=kCloudMpcClearanceM) const {
     for(size_t k=1;k<path.size();++k) {
       if(Clock::now()>=deadline)return -1;
       const Point& a=path[k-1];const Point d=path[k]-a;const double length2=d.squaredNorm();
@@ -54,7 +55,7 @@ class CloudObstacleIndex {
         size_t visited=0;
         for(int id:ids) {
           if((++visited%1024)==0 && Clock::now()>=deadline)return -1;
-          if(distance2(points[id],a,d,length2)<clearance*clearance)return 0;
+          if(distance2(points[id],a,d,length2)<=clearance*clearance)return 0;
         }
       }
     }
@@ -74,13 +75,13 @@ class CloudPoseMpc {
     auto stop=[&](const std::string& reason) {if(Clock::now()>=deadline)return fail("cloud pose MPC deadline exceeded");CloudPoseMpcResult r;r.success=true;r.blocked=true;r.error=reason;r.poses.push_back(Eigen::Vector3d::Zero());r.solve_ms=ms();return r;};
     if(!std::isfinite(deadline_) || deadline_<=0. || !goal.allFinite() || goal.norm()>10.
        || !previous.allFinite() || previous.lpNorm<1>()>.100001 || !std::isfinite(yaw)
-       || !std::isfinite(previous_yaw) || std::abs(previous_yaw)>.100001 || obstacles.size()>500000)
+       || !std::isfinite(previous_yaw) || std::abs(previous_yaw)>.150001 || obstacles.size()>500000)
       return fail("invalid cloud pose MPC input");
     bool close=false;
     for(size_t i=0;i<obstacles.size();++i) {
       const auto& p=obstacles[i];
       if(!p.allFinite() || p.squaredNorm()>16.000001)return fail("invalid cloud obstacle point");
-      close=close || p.squaredNorm()<.55*.55;
+      close=close || p.squaredNorm()<=kCloudMpcClearanceM*kCloudMpcClearanceM;
       if(i%1024==0 && Clock::now()>=deadline)return fail("cloud pose MPC deadline exceeded");
     }
     if(Clock::now()>=deadline)return fail("cloud pose MPC deadline exceeded");

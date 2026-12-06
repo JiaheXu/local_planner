@@ -21,13 +21,16 @@ int main() {
   Eigen::Vector3d previous=Eigen::Vector3d::Zero(), pose=previous;
   for(size_t i=0;i<far.controls.size();++i) {
     const auto& u=far.controls[i];
-    check(u.head<2>().lpNorm<1>()<=.100001 && std::abs(u.z())<=.100001,"speed bounds");
+    check(u.head<2>().lpNorm<1>()<=.100001 && std::abs(u.z())<=.150001,"speed bounds");
     check((u-previous).head<2>().lpNorm<Eigen::Infinity>()<=.014001 && std::abs(u.z()-previous.z())<=.020001,"acceleration bounds");
     pose=PoseMpc::step(pose,u);
     check((pose-far.poses[i+1]).norm()<1e-8,"nonlinear trajectory agrees with controls");
     previous=u;
   }
   auto near=solver.solve({.05,0.},.08,{0.,0.},0.);
+  check(std::abs(far.controls.back().z()-.15)<1e-5,"50 percent faster angular ceiling");
+  check(std::abs(PoseMpc::yaw_cap(0.,1.)-.045)<1e-9,"terminal yaw envelope scales by 50 percent");
+  check(solver.solve({1.,0.},1.,{0.,0.},.15).success,"accept previous yaw at new limit");
   check(near.success,near.error.c_str());
   check(near.controls.back().head<2>().norm()<far.controls.back().head<2>().norm(),"near goal translates slower");
   check(std::abs(near.controls.back().z())<std::abs(far.controls.back().z()),"near goal turns slower");

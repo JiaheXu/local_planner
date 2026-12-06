@@ -1,0 +1,21 @@
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Local colcon build products
+/build/
+/install/
+/log/
+
+# Generated MPC analysis results (keep the plotting and solver source)
+/outputs/mpc-pipeline/*.pdf
+/outputs/mpc-pipeline/*.png
+/outputs/mpc-pipeline/*.csv
+
+# Model weights and checkpoint bundles
+checkpoints/
+*.ckpt
+*.pth
+*.safetensors

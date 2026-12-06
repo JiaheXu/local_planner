@@ -15,7 +15,7 @@ from nav_msgs.msg import Odometry, Path
 from sensor_msgs.msg import LaserScan, PointCloud2
 from std_msgs.msg import Empty, String
 
-from local_planner_core import (FRAME, GoalSequence, PathSession, collision_free, follow,
+from local_planner_core import (CLOUD_MPC_CLEARANCE_M, FRAME, GoalSequence, PathSession, collision_free, follow,
                                 front_mount, rear_cloud_mount, relative_goal, world_path, limit_goal_velocity,
                                 path_collision_free, projected_obstacle_cloud)
 from collision_feedback import choose_collision_source
@@ -482,7 +482,7 @@ class LocalPlanner(Node):
             if (result.header.frame_id != FRAME or result.path.header != result.header
                     or not all(math.isfinite(x) for x in values)
                     or any(x != 0. for x in (v.z, w.x, w.y))
-                    or (not pose_control and w.z != 0.) or abs(w.z) > .100001
+                    or (not pose_control and w.z != 0.) or abs(w.z) > .150001
                     or abs(v.x) + abs(v.y) > .100001 or not 0 <= result.solve_ms <= 40.
                     or len(local) != (1 if result.blocked else 21) or not np.isfinite(local).all()
                     or np.any(np.linalg.norm(local, axis=1) > .201)
@@ -542,7 +542,7 @@ class LocalPlanner(Node):
             # an unsafe cached prediction immediately, including the current footprint.
             local = np.vstack([np.zeros((1, 2)),
                                [relative_goal(xy, pose) for xy in self.mpc_path]])
-            if not path_collision_free(local, self.points, clearance=.55 - 1e-5):
+            if not path_collision_free(local, self.points):
                 self.reset_mpc(reason='new cloud invalidated MPC prediction')
                 self.session.reason = 'blocked: new cloud invalidated MPC prediction'
                 return (0., 0.)
@@ -621,7 +621,7 @@ class LocalPlanner(Node):
                                                          self.sequence.POSITION_TOLERANCE)
                         # Limiting can change the prediction's direction during a
                         # reversal. Check the actual command through owner expiry.
-                        if not collision_free(vx, wz, self.points, vy=vy, clearance=.55, horizon=.2):
+                        if not collision_free(vx, wz, self.points, vy=vy, clearance=CLOUD_MPC_CLEARANCE_M, horizon=.2):
                             vx, vy, wz = 0., 0., 0.
                             # While waiting, preserve the current epoch/request and
                             # its deadline. Repeated checks must not starve replies.

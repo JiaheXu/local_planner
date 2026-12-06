@@ -273,7 +273,7 @@ def test_cancel_and_inflight_reply_cannot_restart_motion(boundary):
     assert commands[-1].linear.x==0.
 
 
-@pytest.mark.parametrize('point', [[.50,0.],[.60,0.]])
+@pytest.mark.parametrize('point', [[.39,0.],[.45,0.]])
 def test_new_cloud_invalidates_cached_cpp_prediction(boundary,point):
     state,result,_=boundary
     state.mpc_result(result)
@@ -296,7 +296,7 @@ def test_mid_drive_invalidation_waits_for_new_result(boundary, monkeypatch):
     state.started = 1.  # Drive phase started long before this recent reply.
     state.mpc_result(result)
     old_reply = result
-    state.points = np.array([[.60,0.]])  # Obstruct the prediction, not the origin.
+    state.points = np.array([[.45,0.]])  # Obstruct the prediction, not the origin.
     state.cloud_stamp += 1
     module.LocalPlanner.tick(state)
     assert state.session.goal is not None and commands[-1].linear.x == 0.
@@ -398,7 +398,7 @@ def test_clipped_reversal_checks_actual_command_clearance(boundary):
     result.command.linear.x=-.004
     for i,item in enumerate(result.path.poses):
         item.pose.position.x=-.004*.1*i
-    state.points=np.array([[.5501,0.]])
+    state.points=np.array([[.4001,0.]])
     state.mpc_result(result)
     assert state.mpc_velocity==(-.004,0.)  # Prediction moves away from the obstacle.
     assert state.bounded_mpc_command(-.004,0.,10.05)[0]==pytest.approx(.003)
