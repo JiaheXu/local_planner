@@ -3,12 +3,13 @@ import math
 from pathlib import Path
 
 import numpy as np
+from scipy.spatial import cKDTree
 import yaml
 
 from ament_index_python.packages import get_package_share_directory
 
 FRAME = 'astribot_viz_chassis'
-CLOUD_MPC_CLEARANCE_M = 0.40
+CLOUD_MPC_CLEARANCE_M = 0.30
 
 
 def front_mount():
@@ -56,7 +57,7 @@ def cloud_xyz(cloud):
     return np.column_stack(columns)
 
 
-def obstacle_points(xyz, mount):
+def obstacle_points(xyz, mount, *, neighbor_radius_m=0.):
     xyz = np.asarray(xyz)
     if xyz.ndim != 2 or xyz.shape[1] != 3 or not len(xyz):
         raise ValueError('empty/invalid cloud')
@@ -69,7 +70,14 @@ def obstacle_points(xyz, mount):
     distance = np.hypot(base[:, 0], base[:, 1])
     # Nominal chassis-only self filter. Extended arms require separate qualification.
     keep = (base[:, 2] >= .03) & (base[:, 2] <= 1.8) & (distance >= .30) & (distance <= 4.)
-    return base[keep, :2]
+    candidates = base[keep]
+    if neighbor_radius_m > 0 and len(candidates):
+        # The nearest match is the return itself. Query only the second match
+        # to bound memory even when many returns occupy the same neighborhood.
+        distances, _ = cKDTree(candidates).query(
+            candidates, k=[2], distance_upper_bound=np.nextafter(neighbor_radius_m, np.inf))
+        candidates = candidates[distances[:, 0] <= neighbor_radius_m]
+    return candidates[:, :2]
 
 
 def relative_goal(goal, pose):
@@ -83,12 +91,7 @@ def world_path(path, pose):
     return np.asarray(path) @ np.array([[c, s], [-s, c]]) + np.asarray(pose[:2])
 
 
-def follow(goal, pose, path):
-    error = math.hypot(goal[0] - pose[0], goal[1] - pose[1])
-    if error <= .03:
-        return 0., 0., True
-    if len(path) < 2 or not np.isfinite(path).all():
-        return 0., 0., False
+def library_lookahead(pose, path):
     # Path is anchored to its acquisition pose; never subtract map pose from a local path.
     nearest = int(np.argmin(np.linalg.norm(path - np.asarray(pose[:2]), axis=1)))
     target = path[-1]
@@ -96,15 +99,23 @@ def follow(goal, pose, path):
         if math.hypot(point[0] - pose[0], point[1] - pose[1]) >= .15:
             target = point
             break
-    local = relative_goal(target, pose)
+    return relative_goal(target, pose)
+
+
+def follow(goal, pose, path):
+    if math.dist(goal, pose[:2]) <= .03:
+        return 0., 0., True
+    if len(path) < 2 or not np.isfinite(path).all():
+        return 0., 0., False
+    local = library_lookahead(pose, path)
     angle = math.atan2(local[1], local[0])
     yaw = max(-.1, min(.1, angle))
     speed = .05 if abs(angle) <= .35 else 0.
     return speed, yaw, False
 
 
-def collision_free(vx, wz, points, *, vy=0., clearance=.40, horizon=2.):
-    """Check the commanded sweep; default is 2 s at a 0.40 m chassis margin."""
+def collision_free(vx, wz, points, *, vy=0., clearance=CLOUD_MPC_CLEARANCE_M, horizon=2.):
+    """Check the commanded sweep; default is 2 s at the cloud MPC chassis-center radius."""
     if (not all(math.isfinite(x) for x in (vx, vy, wz, clearance, horizon))
             or clearance <= 0 or horizon <= 0 or not np.isfinite(points).all()):
         return False

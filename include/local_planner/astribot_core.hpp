@@ -229,6 +229,7 @@ struct CollisionCloud {
 struct GoalSequence {
   Point goal=Point::Zero();
   double target_yaw=0.;
+  bool two_way=false;
   std::string phase="idle";
   void begin(Point next,double yaw) {
     require(next.allFinite() && std::isfinite(yaw),"invalid goal position or yaw");
@@ -246,6 +247,7 @@ struct GoalSequence {
     if (near) phase="rotate_to_yaw";
     if (phase=="drive") return {0,false};
     double desired=near ? target_yaw : std::atan2(delta.y(),delta.x());
+    if (!near && two_way && std::cos(desired-pose.z())<0.) desired+=M_PI;
     double error=std::atan2(std::sin(desired-pose.z()),std::cos(desired-pose.z()));
     if (std::abs(error)<=.05) { phase=near ? "done" : "drive"; return {0,near}; }
     return {std::max(-.1,std::min(.1,error)),false};
@@ -274,7 +276,7 @@ struct PathSession {
   }
   bool valid(double now) const { return active && within(now-received,0,.3); }
 };
-inline Point follow(const Point &goal,const Pose &pose,const Path &path) {
+inline Point follow(const Point &goal,const Pose &pose,const Path &path,bool two_way=false) {
   if ((goal-pose.head<2>()).norm()<=.03 || path.size()<2) return Point::Zero();
   size_t nearest=0;
   double distance=std::numeric_limits<double>::infinity();
@@ -288,6 +290,8 @@ inline Point follow(const Point &goal,const Pose &pose,const Path &path) {
   });
   Point local=relative_goal(target==path.end()?path.back():*target,pose);
   double angle=std::atan2(local.y(),local.x());
-  return Point(std::abs(angle)<=.35 ? .05 : 0.,std::max(-.1,std::min(.1,angle)));
+  const bool reverse=two_way && local.x()<0.;
+  if(reverse) angle=std::atan2(-local.y(),-local.x());
+  return Point(std::abs(angle)<=.35 ? (reverse ? -.05 : .05) : 0.,std::max(-.1,std::min(.1,angle)));
 }
 }  // namespace astribot

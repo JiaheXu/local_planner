@@ -37,8 +37,9 @@ class RemotePlanner(LocalPlanner):
         if not self.ignore_lidar:
             choose_collision_source(self.collision_inputs, now, self.nav.stamp,
                 check_publishers=self.collision_publishers, mode=self.collision_lidar)
-        if len(self.get_publishers_info_by_topic(PREFIX + '/mpc_result')) != 1:
-            raise ValueError('MPC backend publisher missing or duplicated')
+        output = '/path' if self.backend == 'library' else '/mpc_result'
+        if len(self.get_publishers_info_by_topic(PREFIX + output)) != 1:
+            raise ValueError(f'{self.backend} backend publisher missing or duplicated')
         return True
 
     def create_publisher(self, cls, topic, *args, **kwargs):

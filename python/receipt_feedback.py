@@ -4,10 +4,11 @@ Header clocks are never compared to each other or to the PC clock. Source stamps
 remain unchanged and must advance for sensor replay checks.
 """
 import math
+import numpy as np
 from navigation_feedback import NavigationFeedback as ReferenceNavigation
 from navigation_feedback import validate_navigation as validate_reference
 from collision_feedback import CollisionCloud as ReferenceCloud
-from local_planner_core import cloud_xyz, obstacle_points
+from local_planner_core import CLOUD_MPC_CLEARANCE_M, FRAME
 
 MAX_AGE_S = 2.
 
@@ -55,6 +56,24 @@ def validate_navigation(status):
 
 
 class CollisionCloud(ReferenceCloud):
+    def footprint_clearance(self, now, *, publishers, clearance=CLOUD_MPC_CLEARANCE_M):
+        """Estimate current XY clearance using the entire filtered cloud."""
+        reason = self.problem(now, None)
+        if publishers != 1:
+            reason = f'expected one {self.side} cloud publisher, found {publishers}'
+        report = dict(state='unknown', source=self.side, frame_id=FRAME,
+                      radius_m=clearance,
+                      scan_stamp_ns=str(self.stamp) if self.stamp else None,
+                      nearest_m=None, nearest_xy_m=None, points_inside=None)
+        if reason or not len(self.points):
+            return dict(report, reason=reason or 'no retained obstacle returns')
+        distances = np.hypot(self.points[:, 0], self.points[:, 1])
+        i = int(np.argmin(distances))
+        inside = int(np.count_nonzero(distances <= clearance))
+        return dict(report, state='inside_clearance' if inside else 'clear',
+                    nearest_m=float(distances[i]), nearest_xy_m=self.points[i].tolist(),
+                    points_inside=inside)
+
     def receive(self, message, *, now):
         try:
             if self.fault:
@@ -68,9 +87,7 @@ class CollisionCloud(ReferenceCloud):
                 raise ValueError('cloud monotonic clock regressed/invalid')
             if message.header.frame_id != 'livox_frame':
                 raise ValueError('unqualified cloud frame; expected livox_frame')
-            points = obstacle_points(cloud_xyz(message), self.mount)
-            self.points, self.stamp, self.received = points, stamp, now
-            self.error = ''
+            self.store_scan(message, stamp, now)
         except (ValueError, TypeError) as exc:
             self.error = f'{self.side}: {exc}'
 

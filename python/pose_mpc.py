@@ -18,8 +18,8 @@ def limit_goal_yaw_rate(rate, pose, goal, target_yaw):
     return max(-cap,min(cap,rate))
 
 
-def validate_pose_prediction(path, command, previous):
-    if len(path.poses)!=21 or len(previous)!=3:
+def validate_pose_prediction(path, command, previous, steps=20):
+    if len(path.poses)!=steps+1 or len(previous)!=3:
         raise ValueError('invalid pose MPC horizon')
     xyz=np.array([[p.pose.position.x,p.pose.position.y,p.pose.position.z] for p in path.poses])
     quat=np.array([[p.pose.orientation.x,p.pose.orientation.y,p.pose.orientation.z,p.pose.orientation.w]

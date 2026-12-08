@@ -1,12 +1,13 @@
 #pragma once
 #include "local_planner/pose_mpc.hpp"
+#include <limits>
 #include <array>
+#include <stdexcept>
 namespace local_planner {
-constexpr double kCloudMpcClearanceM = 0.40;
+constexpr double kCloudMpcClearanceM = 0.30;
+struct ObstacleCost { double margin=.30, weight=4.; };
 struct CloudPoseMpcResult:PoseMpcResult {bool blocked=false;};
 
-// Direct-goal pose MPC with post-solve cloud collision checks only.
-// No candidate assets, path selector or obstacle constraints in the QP.
 // Retain every point. Occupied cells only accelerate exact segment checks; they
 // do not replace returns with voxel centres or certify unobserved space.
 class CloudObstacleIndex {
@@ -23,7 +24,8 @@ class CloudObstacleIndex {
     const double t=length2>0.?std::max(0.,std::min(1.,(p-a).dot(d)/length2)):0.;
     return (p-a-t*d).squaredNorm();
   }
-  int clear_controls(const std::vector<Eigen::Vector3d>& controls,Clock::time_point deadline) const {
+  int clear_controls(const std::vector<Eigen::Vector3d>& controls,Clock::time_point deadline,
+                     double radius=kCloudMpcClearanceM) const {
     Points path{Point::Zero()};Eigen::Vector3d p=Eigen::Vector3d::Zero();
     for(const auto& u:controls)for(int sub=0;sub<10;++sub) {
       const double turn=.01*u.z();Point delta;
@@ -37,7 +39,7 @@ class CloudObstacleIndex {
     }
     // At |v|<=.1, |w|<=.1, each 10 ms arc deviates from its chord by
     // at most v*w*dt^2/8 = 1.25e-7 m; round outward for numerical error.
-    return clear(path,deadline,kCloudMpcClearanceM + 2e-7);
+    return clear(path,deadline,radius + 2e-7);
   }
   // -1 means deadline; 0 collision; 1 clear. Check whole segments, not vertices.
   int clear(const Points& path,Clock::time_point deadline,double radius=kCloudMpcClearanceM) const {
@@ -51,7 +53,7 @@ class CloudObstacleIndex {
         const auto& ids=bins[x*width+y];if(ids.empty())continue;
         const double centre2=distance2(Point(-3.95+.1*x,-3.95+.1*y),a,d,length2);
         if(centre2>(clearance+.071)*(clearance+.071))continue;
-        if(centre2<(clearance-.071)*(clearance-.071))return 0;
+        if(clearance>.071 && centre2<(clearance-.071)*(clearance-.071))return 0;
         size_t visited=0;
         for(int id:ids) {
           if((++visited%1024)==0 && Clock::now()>=deadline)return -1;
@@ -65,7 +67,15 @@ class CloudObstacleIndex {
 
 class CloudPoseMpc {
  public:
-  explicit CloudPoseMpc(double deadline=.04):deadline_(deadline) {}
+  explicit CloudPoseMpc(double deadline=.04, double clearance=kCloudMpcClearanceM,
+                        ObstacleCost cost={}, std::int64_t steps=20)
+      : deadline_(deadline), clearance_(clearance), cost_(cost), steps_(PoseMpc::checked_steps(steps)) {
+    if(!(clearance_>0. && clearance_<=4.))
+      throw std::invalid_argument("chassis_clearance_m must be positive and within the 4 m cloud range");
+    if(!std::isfinite(cost_.margin) || cost_.margin<=0. || cost_.margin>4. ||
+       !std::isfinite(cost_.weight) || cost_.weight<0. || cost_.weight>100.)
+      throw std::invalid_argument("invalid route obstacle cost margin or weight");
+  }
   CloudPoseMpcResult solve(const Point& goal,double yaw,const Points& obstacles,const Point& previous,double previous_yaw,
                            std::chrono::steady_clock::time_point start=std::chrono::steady_clock::now()) {
     using Clock=std::chrono::steady_clock;
@@ -81,21 +91,66 @@ class CloudPoseMpc {
     for(size_t i=0;i<obstacles.size();++i) {
       const auto& p=obstacles[i];
       if(!p.allFinite() || p.squaredNorm()>16.000001)return fail("invalid cloud obstacle point");
-      close=close || p.squaredNorm()<=kCloudMpcClearanceM*kCloudMpcClearanceM;
+      close=close || p.squaredNorm()<=clearance_*clearance_;
       if(i%1024==0 && Clock::now()>=deadline)return fail("cloud pose MPC deadline exceeded");
     }
     if(Clock::now()>=deadline)return fail("cloud pose MPC deadline exceeded");
     if(close)return stop("obstacle inside clearance");
     CloudObstacleIndex index(obstacles);
+    Points reference;
+    std::vector<PositionBound> corridor;
+    const double reach=.1*.1*steps_;
+    const Point* closest=nullptr;
+    Points nearby;
+    const double band=clearance_+cost_.margin;
+    for(const auto& point:obstacles) {
+      const double distance=point.norm();
+      // A goal inside this obstacle disk has a geometric lower bound on
+      // remaining distance. Only finish when the chassis attains that bound.
+      const double lower_bound=clearance_-(goal-point).norm();
+      if(lower_bound>0. && goal.norm()<=lower_bound+.005)
+        return stop("closest reachable point");
+      if(distance<=clearance_+reach && (!closest || distance<closest->norm()))
+        closest=&point;
+      if(cost_.weight>0. && distance<band+reach) nearby.push_back(point);
+    }
+    if(closest)
+      corridor.push_back({closest->normalized(),std::max(0.,closest->norm()-clearance_-.000001)});
+    // Linearize the squared clearance shortfall about a direct, reachable
+    // nominal position at each knot. Shifting the XY tracking target adds
+    // the corresponding linear term to the existing quadratic objective.
+    if(!nearby.empty()) {
+      for(int i=0;i<steps_;++i) {
+        if(Clock::now()>=deadline)return fail("cloud pose MPC deadline exceeded");
+        const double fraction=std::min(1.,.01*(i+1)/std::max(1e-12,goal.lpNorm<1>()));
+        const Point nominal=fraction*goal;
+        const Point* nearest=nullptr;
+        double best=band*band;
+        for(const auto& point:nearby) {
+          const double d2=(nominal-point).squaredNorm();
+          if(d2<best) {best=d2; nearest=&point;}
+        }
+        Point target=goal;
+        if(nearest && best>1e-12) {
+          const double d=std::sqrt(best);
+          // PoseMpc uses an XY tracking weight of 5. Bound the linear
+          // approximation to one horizon of feasible translation.
+          const double shift=std::min(reach,cost_.weight*(band-d)/5.);
+          target+=shift*(nominal-*nearest)/d;
+        }
+        if(target.norm()>10.) target=10.*target.normalized();
+        reference.push_back(target);
+      }
+    }
     const double remaining=std::chrono::duration<double>(deadline-Clock::now()).count();
     if(remaining<=0.)return fail("cloud pose MPC deadline exceeded");
-    auto solved=PoseMpc(remaining).solve(goal,yaw,previous,previous_yaw);
+    auto solved=PoseMpc(remaining,steps_).solve(goal,yaw,previous,previous_yaw,reference,corridor);
     if(!solved.success)return fail(solved.error);
     Points rollout;rollout.reserve(solved.poses.size());for(const auto& p:solved.poses)rollout.push_back(p.head<2>());
-    const int clear=index.clear(rollout,deadline);
+    const int clear=index.clear(rollout,deadline,clearance_);
     if(clear<0)return fail("cloud pose MPC deadline exceeded");
     if(!clear)return stop("MPC rollout crosses clearance");
-    const int swept=index.clear_controls(solved.controls,deadline);
+    const int swept=index.clear_controls(solved.controls,deadline,clearance_);
     if(swept<0)return fail("cloud pose MPC deadline exceeded");
     if(!swept)return stop("held body Twist crosses clearance");
     CloudPoseMpcResult result;static_cast<PoseMpcResult&>(result)=std::move(solved);
@@ -104,6 +159,8 @@ class CloudPoseMpc {
     return result;
   }
  private:
-  double deadline_;
+  double deadline_, clearance_;
+  ObstacleCost cost_;
+  const int steps_;
 };
 }

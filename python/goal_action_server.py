@@ -156,7 +156,8 @@ class GoalActionServer:
             self.node.goal(message)
         if self.node.session.goal is None:
             reason = self.node.session.reason or 'planner cleared goal'
-            state = 'succeeded' if reason.startswith('goal pose reached within ') else 'aborted'
+            completed = reason.startswith(('goal pose reached within ', 'closest reachable point; '))
+            state = 'succeeded' if completed else 'aborted'
             self._finish(goal, state, reason)
             return
         self._feedback(goal, 'planning: ' + self.node.session.reason)

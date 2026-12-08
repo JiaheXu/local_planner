@@ -8,11 +8,20 @@ MAX_CLOUD_AGE_NS = 2_000_000_000
 
 
 class CollisionCloud:
-    def __init__(self, side, mount, clock):
+    def __init__(self, side, mount, clock, *, neighbor_radius_m=0.):
         self.side, self.mount, self.clock = side, mount, clock
+        if not math.isfinite(neighbor_radius_m) or neighbor_radius_m < 0.:
+            raise ValueError('LiDAR neighbor radius must be finite and nonnegative')
+        self.neighbor_radius_m = neighbor_radius_m
         self.stamp, self.received = 0, -math.inf
         self.fault, self.error = False, f'waiting for {side} cloud'
         self.points = np.empty((0, 2))
+
+    def store_scan(self, message, stamp, now):
+        points = obstacle_points(cloud_xyz(message), self.mount, neighbor_radius_m=self.neighbor_radius_m)
+        self.points, self.stamp, self.received = points, stamp, now
+        self.error = (f'{self.side}: no supported obstacle returns'
+                      if self.neighbor_radius_m > 0 and not len(points) else '')
 
     def receive(self, message, *, now):
         try:
@@ -29,9 +38,7 @@ class CollisionCloud:
                 raise ValueError(problem)
             if not -.1e9 <= self.clock.reference_stamp-stamp <= MAX_CLOUD_AGE_NS:
                 raise ValueError('cloud timestamp stale/future relative to odometry')
-            points = obstacle_points(cloud_xyz(message), self.mount)
-            self.points, self.stamp, self.received = points, stamp, now
-            self.error = ''
+            self.store_scan(message, stamp, now)
         except (ValueError, TypeError) as exc:
             self.error = f'{self.side}: {exc}'
 

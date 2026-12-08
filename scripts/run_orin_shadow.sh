@@ -16,4 +16,4 @@ export ROS_LOG_DIR="${WORKSPACE}/log/orin-shadow-ros"
 mkdir -p "${ROS_LOG_DIR}"
 exec 9>"${WORKSPACE}/planner.lock"
 flock -n 9 || { echo 'An Orin planner already holds planner.lock' >&2; exit 1; }
-exec ros2 launch local_planner astribot_orin_shadow.launch.py "bringup_dir:=${BRINGUP}"
+exec ros2 launch local_planner astribot_orin_shadow.launch.py

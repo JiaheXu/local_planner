@@ -34,8 +34,8 @@ PC RViz, domain 0
     -> Orin astribot_orin_mpc (10 Hz requests)
     -> /cocomatrix/local_planner/cmd_vel_shadow
 
-Orin /cocomatrix/fast_lio/front/odometry
-    -> existing astribot_planner_bringup/odometry.py chassis transform
+Orin front FAST-LIO mapping node
+    -> calibrated IMU-to-chassis transform and planar projection
     -> /cocomatrix/local_planner/chassis_odometry
     -> coordinator
 
@@ -46,9 +46,7 @@ Orin status, path_map, cmd_vel_shadow
 
 Goal cancellation travels from `/astribot_viz/goal_cancel` to
 `/cocomatrix/local_planner/goal_cancel`. Bridge routes do not include `/cmd_vel`
-or base-owner services. The Orin source and PC source geometry files were verified
-identical before launch. The onboard chassis converter does not depend on a
-round trip through the PC odometry bridge.
+or base-owner services. FAST-LIO publishes chassis odometry directly on domain 25.
 
 The PC launcher uses the same default DDS transport as the existing RViz.
 An optional `PLANNER_DDS_PROFILE` can select another profile. In this deployment,

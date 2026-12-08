@@ -42,7 +42,7 @@ def main():
             if obstacle == 'distant_obstacle':
                 req.obstacles=[Point(x=1.+.1*math.cos(a),y=.1*math.sin(a))
                                for a in [i*math.pi/30 for i in range(60)]]
-            elif obstacle:req.obstacles=[Point(x=.5)]
+            elif obstacle:req.obstacles=[Point(x=.29)]
             pub.publish(req);wait(lambda:len(results)>index)
             result=results[index]
             assert result.header==req.header and result.epoch==req.epoch
@@ -53,9 +53,8 @@ def main():
             assert result.success,result.error
             assert not result.blocked
             if obstacle == 'distant_obstacle':
-                # Compare with the same direct-goal solve, including simultaneous yaw.
-                assert result.command==results[index-1].command
-                assert [p.pose for p in result.path.poses]==[p.pose for p in results[index-1].path.poses]
+                lateral = max(abs(p.pose.position.y) for p in result.path.poses)
+                assert lateral > .005, 'expected lateral motion around the blocking cylinder'
             if mode:
                 headings=validate_pose_prediction(result.path,result.command,(0.,0.,0.))
                 assert headings[-1]*yaw>0. and result.command.angular.z*yaw>0.

@@ -471,6 +471,7 @@ int main(int argc, char** argv)
         float relY = (-(goalX - vehicleX) * sin(vehicleYaw) + (goalY - vehicleY) * cos(vehicleYaw));
         relativeGoalDis = sqrt(relX * relX + relY * relY);
         if (relativeGoalDis > 1e-3) joyDir = atan2(relY, relX) * 180.0 / PI;
+        if (!twoWayDrive) joyDir = std::max(-90.0f, std::min(90.0f, joyDir));
       }
 
       bool pathFound = false;

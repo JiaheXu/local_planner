@@ -52,8 +52,8 @@ exec 9>"${WORKSPACE}/planner.lock"
 flock -n 9 || { echo 'An Orin planner is running; press Ctrl+C in its terminal first.' >&2; exit 1; }
 LOG_FILE="${WORKSPACE}/log/orin-dispatch-planner.log"
 exec > >(tee -a "${LOG_FILE}") 2>&1
-echo "Direct-goal XY+yaw MPC via the PC base owner; no path selector. Cloud-check mode: ${OBSTACLE_MODE}. Waiting for a new goal."
+echo "XY+yaw MPC via the PC base owner. Obstacle mode: ${OBSTACLE_MODE}. Waiting for a new goal."
 echo "Basic Twist control: ${BASIC_CONTROL}"
 exec ros2 launch local_planner astribot_orin_dispatch.launch.py \
-  "bringup_dir:=${BRINGUP}" "planner_source:=${PACKAGE_ROOT}" "basic_control:=${BASIC_CONTROL}" \
+  "planner_source:=${PACKAGE_ROOT}" "basic_control:=${BASIC_CONTROL}" \
   "ignore_lidar:=${IGNORE_LIDAR}"

@@ -8,6 +8,7 @@ import time
 
 import numpy as np
 import rclpy
+from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from geometry_msgs.msg import Point, PointStamped, PoseStamped, Twist
@@ -16,7 +17,7 @@ from sensor_msgs.msg import LaserScan, PointCloud2
 from std_msgs.msg import Empty, String
 
 from local_planner_core import (CLOUD_MPC_CLEARANCE_M, FRAME, GoalSequence, PathSession, collision_free, follow,
-                                front_mount, rear_cloud_mount, relative_goal, world_path, limit_goal_velocity,
+                                front_mount, rear_cloud_mount, relative_goal, world_path, limit_goal_velocity, library_lookahead,
                                 path_collision_free, projected_obstacle_cloud)
 from collision_feedback import choose_collision_source
 from receipt_feedback import CollisionCloud, NavigationFeedback, validate_navigation, MAX_AGE_S
@@ -50,6 +51,17 @@ class LocalPlanner(Node):
         super().__init__('astribot_local_planner', **kwargs)
         self.dispatch = self.declare_parameter('dispatch', False).value
         self.ignore_lidar = self.declare_parameter('ignore_lidar', False).value
+        self.mpc_prediction_steps = self.declare_parameter(
+            'mpc_prediction_steps', 20, ParameterDescriptor(read_only=True)).value
+        if not 1 <= self.mpc_prediction_steps <= 100:
+            raise ValueError('mpc_prediction_steps must be an integer from 1 to 100')
+        chassis_radius = self.declare_parameter(
+            'chassis_clearance_m', CLOUD_MPC_CLEARANCE_M, ParameterDescriptor(read_only=True)).value
+        obstacle_radius = self.declare_parameter(
+            'lidar_obstacle_radius_m', 0., ParameterDescriptor(read_only=True)).value
+        self.chassis_clearance_m = chassis_radius + obstacle_radius
+        if not (chassis_radius > 0 and obstacle_radius >= 0 and self.chassis_clearance_m <= 4.):
+            raise ValueError('invalid chassis/LiDAR radii: require positive chassis radius, nonnegative obstacle radius and sum <= 4 m')
         self.diagnostics = PlannerDiagnostics(lambda message: print(message, flush=True))
         self.supervised_reverse_test = self.declare_parameter('supervised_reverse_test', False).value
         self.collision_checks_enabled = self.declare_parameter(
@@ -58,6 +70,8 @@ class LocalPlanner(Node):
         if self.collision_lidar not in ('front', 'rear', 'auto'):
             raise ValueError('collision_lidar must be front, rear or auto')
         self.backend = self.declare_parameter('planner_backend', 'mpc').value
+        self.two_way_drive = self.declare_parameter(
+            'twoWayDrive', False, ParameterDescriptor(read_only=True)).value
         if self.backend not in ('mpc', 'library'):
             raise ValueError('planner_backend must be mpc or library')
         if self.ignore_lidar:
@@ -76,8 +90,10 @@ class LocalPlanner(Node):
         self.reset_mpc()
         self.mount = front_mount()
         self.nav = NavigationFeedback()
+        front_neighbor_radius = self.declare_parameter(
+            'front_lidar_neighbor_radius_m', 0., ParameterDescriptor(read_only=True)).value
         self.collision_inputs = {
-            'front': CollisionCloud('front', self.mount, self.nav),
+            'front': CollisionCloud('front', self.mount, self.nav, neighbor_radius_m=front_neighbor_radius),
             'rear': CollisionCloud('rear', rear_cloud_mount(), self.nav)}
         self.selected_lidar = None
         self.session = PathSession()
@@ -103,6 +119,8 @@ class LocalPlanner(Node):
                 self.get_logger().info, started=time.monotonic())
         self.scans = self.create_publisher(LaserScan, PREFIX + '/scan', 1)
         self.obstacles = self.create_publisher(PointCloud2, PREFIX + '/obstacles', 1)
+        self.clearance_pub = self.create_publisher(String, PREFIX + '/footprint_clearance', 1)
+        self.front_cloud_topic = None
         self.goals = self.create_publisher(PointStamped, PREFIX + '/way_point', 1)
         self.cancels = self.create_publisher(Empty, PREFIX + '/cancel', 1)
         self.paths = self.create_publisher(Path, PREFIX + '/path_map', 1)
@@ -116,14 +134,17 @@ class LocalPlanner(Node):
         for side, (topic,) in LIDAR_TOPICS.items():
             if self.ignore_lidar or (self.collision_lidar != 'auto' and side != self.collision_lidar):
                 continue
-            self.create_subscription(PointCloud2, topic,
+            subscription = self.create_subscription(PointCloud2, topic,
                 lambda msg, side=side: self.cloud(msg, side), qos_profile_sensor_data)
+            if side == 'front':
+                self.front_cloud_topic = subscription.topic_name
         self.create_subscription(PoseStamped, '/astribot_viz/goal_pose', self.goal, 1)
         self.create_subscription(Empty, '/astribot_viz/goal_cancel', self.goal_cancel, 1)
         if self.backend == 'library':
             self.create_subscription(Path, PREFIX + '/path', self.path, 1)
         self.create_subscription(String, '/astribot/base/status', self.owner, 1)
         self.create_timer(.05, self.tick)
+        self.create_timer(.5, self.publish_footprint_clearance)
         if self.backend == 'mpc':
             self.create_timer(MPC_PERIOD_S, self.plan_mpc)
         enable_mode = 'maintaining automatic base enable' if self.dispatch else 'shadow only'
@@ -320,7 +341,8 @@ class LocalPlanner(Node):
             self.sequence.begin((p.x, p.y), target_yaw,
                 reverse=getattr(self, 'supervised_reverse_test', False),
                 face_goal=self.backend != 'mpc',
-                concurrent_yaw=self.backend == 'mpc' and not getattr(self, 'supervised_reverse_test', False))
+                concurrent_yaw=(self.backend == 'mpc' or self.two_way_drive)
+                and not getattr(self, 'supervised_reverse_test', False))
             self.started = now
             self.get_logger().info(f'Goal accepted: map_xy=({p.x:.3f},{p.y:.3f}) m '
                                    f'yaw={target_yaw:.3f} rad local_xy=({local[0]:.3f},{local[1]:.3f}) m; '
@@ -367,12 +389,20 @@ class LocalPlanner(Node):
         self.points = sample.points if self.collision_checks_enabled else np.empty((0, 2))
         self.cloud_stamp, self.cloud_received = sample.stamp, sample.received
 
+    def publish_footprint_clearance(self):
+        count = self.count_publishers(self.front_cloud_topic) if self.front_cloud_topic else 0
+        report = self.collision_inputs['front'].footprint_clearance(
+            time.monotonic(), publishers=count, clearance=self.chassis_clearance_m)
+        self.clearance_pub.publish(String(data=json.dumps(report, allow_nan=False)))
+
     def cloud(self, msg, side='front'):
         if getattr(self, 'ignore_lidar', False):
             return
         now = time.monotonic()
         sample = self.collision_inputs[side]
         sample.receive(msg, now=now)
+        if side == 'front':
+            self.publish_footprint_clearance()
         # Display every retained XY return, including before the first goal.
         # A debug cloud never changes goal admission or obstacle freshness.
         if (hasattr(self, 'obstacles') and not sample.problem(now, self.nav.stamp)
@@ -466,9 +496,10 @@ class LocalPlanner(Node):
             return
         pose, received, epoch, previous_velocity = snapshot
         pose_control = len(previous_velocity) == 3
+        steps = self.mpc_prediction_steps if pose_control else 20
         try:
             now = time.monotonic()
-            self.ready(now)
+            current_pose = self.ready(now)
             if epoch != result.epoch or not 0 <= now - received <= MPC_RESULT_TIMEOUT_S:
                 # A late reply is not a new command and must not cancel a goal
                 # or invalidate a newer accepted solution.
@@ -484,8 +515,8 @@ class LocalPlanner(Node):
                     or any(x != 0. for x in (v.z, w.x, w.y))
                     or (not pose_control and w.z != 0.) or abs(w.z) > .150001
                     or abs(v.x) + abs(v.y) > .100001 or not 0 <= result.solve_ms <= 40.
-                    or len(local) != (1 if result.blocked else 21) or not np.isfinite(local).all()
-                    or np.any(np.linalg.norm(local, axis=1) > .201)
+                    or len(local) != (1 if result.blocked else steps + 1) or not np.isfinite(local).all()
+                    or np.any(np.linalg.norm(local, axis=1) > .01 * steps + .001)
                     or np.linalg.norm(local[0]) > 1e-6
                     or (result.blocked and (velocity != (0., 0.) or w.z != 0.))):
                 raise ValueError('invalid C++ MPC result')
@@ -498,9 +529,13 @@ class LocalPlanner(Node):
                 q = result.path.poses[0].pose.orientation
                 if (q.x, q.y, q.z, q.w) != (0., 0., 0., 1.):
                     raise ValueError('invalid blocked pose MPC orientation')
+                if pose_control and result.error == 'closest reachable point':
+                    remaining = math.dist(current_pose[:2], self.session.goal)
+                    self.cancel(reason=f'closest reachable point; {remaining:.3f} m remaining')
+                    return
                 path_yaw = [0.]
             elif pose_control:
-                path_yaw = validate_pose_prediction(result.path, result.command, previous_velocity)
+                path_yaw = validate_pose_prediction(result.path, result.command, previous_velocity, steps)
             elif not result.blocked:
                 controls = np.diff(local, axis=0) / .1
                 if (np.max(np.abs(controls[0] - velocity)) > 1e-6
@@ -516,7 +551,8 @@ class LocalPlanner(Node):
             self.mpc_last_stamp = stamp
             self.mpc_path = world_path(local, pose)
             self.mpc_cloud_stamp = None  # Revalidate against latest cloud before dispatch.
-            self.session.reason = 'blocked: MPC clearance' if result.blocked else 'C++ MPC tracking'
+            self.session.reason = ('blocked: ' + (result.error or 'MPC clearance')
+                                   if result.blocked else 'C++ MPC tracking')
             display = deepcopy(result.path)
             display.header.frame_id = 'map'
             for index, (item, xy) in enumerate(zip(display.poses, self.mpc_path)):
@@ -542,7 +578,7 @@ class LocalPlanner(Node):
             # an unsafe cached prediction immediately, including the current footprint.
             local = np.vstack([np.zeros((1, 2)),
                                [relative_goal(xy, pose) for xy in self.mpc_path]])
-            if not path_collision_free(local, self.points):
+            if not path_collision_free(local, self.points, clearance=self.chassis_clearance_m):
                 self.reset_mpc(reason='new cloud invalidated MPC prediction')
                 self.session.reason = 'blocked: new cloud invalidated MPC prediction'
                 return (0., 0.)
@@ -565,7 +601,10 @@ class LocalPlanner(Node):
             return (0., 0.)
         step = .14 * max(0., min(.1, now - self.last_command_time))
         previous = np.asarray(self.last_translation)
-        limited = np.clip((vx, vy), previous - step, previous + step)
+        # Interpolate both axes together. Independent clipping can turn a clear
+        # diagonal proposal toward an obstacle during acceleration.
+        delta = np.array([vx, vy]) - previous
+        limited = previous + delta * min(1., step / max(np.max(np.abs(delta)), 1e-12))
         if getattr(self, 'supervised_reverse_test', False):
             speed = np.abs(limited).sum()
             if speed > .03:
@@ -587,6 +626,15 @@ class LocalPlanner(Node):
                         raise ValueError('reverse test time/displacement/heading bound reached')
                 previous_phase = self.sequence.phase
                 phase, wz, arrived = self.sequence.update(pose)
+                if (self.sequence.concurrent_yaw and not arrived
+                        and math.dist(pose[:2], self.session.goal) <= self.sequence.POSITION_TOLERANCE):
+                    self.sequence.phase = phase = 'rotate_to_yaw'
+                if arrived and self.sequence.concurrent_yaw and len(self.points):
+                    destination = relative_goal(self.session.goal, pose)
+                    if not path_collision_free([np.zeros(2), destination], self.points,
+                                               clearance=self.chassis_clearance_m):
+                        self.sequence.phase = phase = 'drive'
+                        arrived = False
                 if phase != previous_phase:
                     self.reset_mpc()
                     # A path produced before/during a turn is anchored to an obsolete pose.
@@ -621,7 +669,7 @@ class LocalPlanner(Node):
                                                          self.sequence.POSITION_TOLERANCE)
                         # Limiting can change the prediction's direction during a
                         # reversal. Check the actual command through owner expiry.
-                        if not collision_free(vx, wz, self.points, vy=vy, clearance=CLOUD_MPC_CLEARANCE_M, horizon=.2):
+                        if not collision_free(vx, wz, self.points, vy=vy, clearance=self.chassis_clearance_m, horizon=.2):
                             vx, vy, wz = 0., 0., 0.
                             # While waiting, preserve the current epoch/request and
                             # its deadline. Repeated checks must not starve replies.
@@ -629,14 +677,26 @@ class LocalPlanner(Node):
                                 self.reset_mpc(reason='dispatched MPC clearance')
                             self.session.reason = 'blocked: dispatched MPC clearance'
                     elif not self.session.valid(now):
+                        wz = 0.
                         if now - self.started > .5:
                             raise ValueError('local path stale/missing')
+                    elif self.sequence.concurrent_yaw:
+                        # The lattice selects XY in the map. Express its lookahead
+                        # in the current chassis frame while independently tracking goal yaw.
+                        if len(self.session.path) < 2:
+                            wz = 0.
+                        else:
+                            local = library_lookahead(pose, self.session.path)
+                            speed = min(1., .05 / max(math.hypot(*local), 1e-12))
+                            vx, vy = self.bounded_mpc_command(*(local * speed), now)
+                            vx, vy = limit_goal_velocity((vx, vy), pose, self.session.goal)
                     else:
                         vx, wz, _ = follow(self.session.goal, pose, self.session.path)
                 else:
                     self.session.reason = phase
                 # The same collision gate covers both in-place rotations and path following.
-                if self.session.goal is not None and not collision_free(vx, wz, self.points, vy=vy):
+                if self.session.goal is not None and not collision_free(
+                        vx, wz, self.points, vy=vy, clearance=self.chassis_clearance_m):
                     vx, vy, wz = 0., 0., 0.
                     if self.mpc_received != -math.inf:
                         self.reset_mpc(reason=f'{self.selected_lidar} collision envelope')
@@ -677,13 +737,15 @@ class LocalPlanner(Node):
                 service_ready=self.enable_client.service_is_ready())
         status = dict(
             active=self.session.goal is not None, phase=self.sequence.phase, reason=self.session.reason,
+            state=('waiting for goal' if self.session.goal is None else
+                   'stopped for collision' if self.session.reason.startswith('blocked:') else self.sequence.phase),
             dispatch=self.dispatch, owner_status_required=getattr(self, 'requires_owner_status', True),
             output_topic=self.output_topic, planner_backend=self.backend,
             collision_checks_enabled=self.collision_checks_enabled,
             obstacle_points=len(self.points),
-            obstacle_method=('direct_goal_pose_mpc_collision_stop' if self.backend == 'mpc'
-                             and not getattr(self, 'ignore_lidar', False) else 'disabled_or_legacy'),
-            path_selector_enabled=False if self.backend == 'mpc' else True,
+            obstacle_method=('cloud_constrained_pose_mpc' if self.backend == 'mpc'
+                             and self.collision_checks_enabled else 'disabled_or_legacy'),
+            path_selector_enabled=(self.backend == 'library' or self.collision_checks_enabled),
             ignore_lidar=getattr(self, 'ignore_lidar', False),
             supervised_reverse_test=getattr(self, 'supervised_reverse_test', False),
             sensor_freshness_policy='independent_receipt_age_2s',
@@ -705,8 +767,14 @@ class LocalPlanner(Node):
             # of the commanded velocity; never label a sent command as movement.
             side = self.selected_lidar or ('rear' if self.collision_lidar == 'rear' else 'front')
             sample = self.collision_inputs[side]
+            goal = self.session.goal
+            # Action acceptance can precede session.begin() while inputs become ready.
+            pending = getattr(getattr(self, 'goal_actions', None), 'active', None)
+            if goal is None and pending and not pending.started and not pending.cancel_pending:
+                position = pending.handle.request.pose.pose.position
+                goal = (position.x, position.y)
             self.diagnostics.emit(now, status=status, owner=self.owner_status,
-                nav=self.nav.fields(now), goal=self.session.goal,
+                nav=self.nav.fields(now), goal=goal,
                 lidar_age_ms=None if self.ignore_lidar else (now-sample.received)*1000,
                 owner_age_ms=(now-self.owner_received)*1000)
 

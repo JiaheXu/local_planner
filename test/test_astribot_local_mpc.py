@@ -26,7 +26,7 @@ def boundary(monkeypatch):
     from geometry_msgs.msg import PoseStamped, Twist
     transport = SimpleNamespace(publish=lambda msg: None)
     commands = []
-    state = SimpleNamespace(backend='mpc', mpc_epoch=1, mpc_last_stamp=0,
+    state = SimpleNamespace(backend='mpc', mpc_prediction_steps=20, chassis_clearance_m=.30, mpc_epoch=1, mpc_last_stamp=0,
         selected_lidar='front', collision_checks_enabled=True, collision_inputs={}, nav=SimpleNamespace(stamp=1_000_000_000),
         mpc_received=-float('inf'), mpc_wait_started=10., mpc_wait_reason='first result',
         mpc_velocity=(0.,0.), mpc_solve_ms=None,
@@ -64,10 +64,15 @@ def test_cpp_result_passes_current_gates(boundary):
     assert state.mpc_drive((0.,0.,0.),10.05)==(.014,0.)
 
 
-def test_pose_mpc_result_drives_yaw_and_cancel_clears_it(boundary):
+@pytest.mark.parametrize('steps', [20, 40])
+def test_pose_mpc_result_drives_yaw_and_cancel_clears_it(boundary, steps):
     import math
     import local_planner_node as module
     state,result,commands=boundary
+    state.mpc_prediction_steps=steps
+    from copy import deepcopy
+    while len(result.path.poses) < steps + 1:
+        result.path.poses.append(deepcopy(result.path.poses[0]))
     state.ignore_lidar=True
     state.sequence.begin((1.,0.),1.,concurrent_yaw=True)
     state.mpc_requests[1000000000]=((0.,0.,0.),10.,1,(0.,0.,0.))
@@ -149,7 +154,7 @@ def test_collision_switch_controls_obstacles_for_planning(boundary, enabled):
 
 
 @pytest.mark.parametrize('turning', [False, True], ids=['drive', 'turn'])
-def test_configured_front_obstacle_stops_commands(boundary, turning):
+def test_configured_front_obstacle_checks_command_sweep(boundary, turning):
     """The shipped configuration must retain front obstacles through dispatch."""
     import yaml
     import local_planner_node as module
@@ -184,8 +189,11 @@ def test_configured_front_obstacle_stops_commands(boundary, turning):
     module.LocalPlanner.tick(state)
     assert commands[-1].linear.x == 0.
     assert commands[-1].linear.y == 0.
-    assert commands[-1].angular.z == 0.
-    assert state.session.reason.startswith('blocked:')
+    if turning:
+        assert commands[-1].angular.z > 0.
+    else:
+        assert commands[-1].angular.z == 0.
+        assert state.session.reason.startswith('blocked:')
 
 
 def test_cloud_cadence_jitter_does_not_cancel_drive(boundary, monkeypatch):
@@ -273,7 +281,7 @@ def test_cancel_and_inflight_reply_cannot_restart_motion(boundary):
     assert commands[-1].linear.x==0.
 
 
-@pytest.mark.parametrize('point', [[.39,0.],[.45,0.]])
+@pytest.mark.parametrize('point', [[.29,0.],[.35,0.]])
 def test_new_cloud_invalidates_cached_cpp_prediction(boundary,point):
     state,result,_=boundary
     state.mpc_result(result)
@@ -296,7 +304,7 @@ def test_mid_drive_invalidation_waits_for_new_result(boundary, monkeypatch):
     state.started = 1.  # Drive phase started long before this recent reply.
     state.mpc_result(result)
     old_reply = result
-    state.points = np.array([[.45,0.]])  # Obstruct the prediction, not the origin.
+    state.points = np.array([[.35,0.]])  # Obstruct the prediction, not the origin.
     state.cloud_stamp += 1
     module.LocalPlanner.tick(state)
     assert state.session.goal is not None and commands[-1].linear.x == 0.
@@ -321,7 +329,7 @@ def test_repeated_collision_checks_do_not_reset_wait_or_discard_inflight(boundar
     state, result, commands = boundary
     state.started = 1.
     state.mpc_result(result)
-    state.points = np.array([[.35,0.]])  # Both collision gates will reject.
+    state.points = np.array([[.30,0.]])  # Both collision gates will reject.
     state.cloud_stamp += 1
     module.LocalPlanner.tick(state)
     epoch = state.mpc_epoch
@@ -398,7 +406,7 @@ def test_clipped_reversal_checks_actual_command_clearance(boundary):
     result.command.linear.x=-.004
     for i,item in enumerate(result.path.poses):
         item.pose.position.x=-.004*.1*i
-    state.points=np.array([[.4001,0.]])
+    state.points=np.array([[.3001,0.]])
     state.mpc_result(result)
     assert state.mpc_velocity==(-.004,0.)  # Prediction moves away from the obstacle.
     assert state.bounded_mpc_command(-.004,0.,10.05)[0]==pytest.approx(.003)

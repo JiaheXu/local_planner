@@ -1,6 +1,9 @@
 #pragma once
 #include "local_planner/planar_mpc.hpp"
 #include <Eigen/Geometry>
+#include <Eigen/SparseCore>
+#include <cstdint>
+#include <stdexcept>
 
 namespace local_planner {
 struct PoseMpcResult {
@@ -11,12 +14,23 @@ struct PoseMpcResult {
   std::vector<Eigen::Vector3d> poses, controls;
 };
 
+// Convex XY corridor in the request chassis frame: normal.dot(position) <= limit.
+struct PositionBound {
+  Point normal;
+  double limit;
+};
+
 // Body-velocity tracking MPC. One sequential-QP linearization per request;
 // return the nonlinear rollout, not the affine approximation, for validation.
 class PoseMpc {
  public:
-  enum { horizon=20, variables=60 };
-  explicit PoseMpc(double deadline=.04): deadline_(deadline) {}
+  static int checked_steps(std::int64_t steps) {
+    if (steps < 1 || steps > 100)
+      throw std::invalid_argument("mpc_prediction_steps must be an integer from 1 to 100");
+    return static_cast<int>(steps);
+  }
+  explicit PoseMpc(double deadline=.04, std::int64_t steps=20)
+      : deadline_(deadline), horizon(checked_steps(steps)) {}
   static Eigen::Vector3d step(const Eigen::Vector3d& p,const Eigen::Vector3d& u) {
     Eigen::Vector3d next=p;
     next.head<2>()+=.1*(Eigen::Rotation2Dd(p.z())*u.head<2>());
@@ -28,7 +42,7 @@ class PoseMpc {
     return std::abs(error)<=.05 ? 0. : std::min({.15,.045+.105*std::min(distance/.3,1.),1.2*std::abs(error)});
   }
   PoseMpcResult solve(const Point& goal,double goal_yaw,const Point& previous,double previous_yaw,
-                      const Points& reference={}) {
+                      const Points& reference={}, const std::vector<PositionBound>& corridor={}) {
     using Clock=std::chrono::steady_clock;
     const auto start=Clock::now();
     auto elapsed=[&]() {return std::chrono::duration<double>(Clock::now()-start).count();};
@@ -36,18 +50,24 @@ class PoseMpc {
     if(!goal.allFinite() || goal.norm()>10. || !previous.allFinite() || previous.lpNorm<1>()>.100001
        || !std::isfinite(goal_yaw) || !std::isfinite(previous_yaw) || std::abs(previous_yaw)>.150001
        || !std::isfinite(deadline_) || deadline_<=0.)return fail("invalid pose MPC input");
-    if(!reference.empty() && reference.size()!=horizon)return fail("invalid pose reference horizon");
+    if(!reference.empty() && reference.size()!=static_cast<size_t>(horizon))return fail("invalid pose reference horizon");
     for(const auto& p:reference)
       if(!p.allFinite() || p.norm()>10.)return fail("invalid pose reference point");
+    for(const auto& bound:corridor)
+      if(!bound.normal.allFinite() || bound.normal.squaredNorm()<1e-10 || !std::isfinite(bound.limit))
+        return fail("invalid obstacle constraint");
     goal_yaw=std::atan2(std::sin(goal_yaw),std::cos(goal_yaw));
     Eigen::Vector3d prev(previous.x(),previous.y(),previous_yaw), nominal=Eigen::Vector3d::Zero();
+    const int variables=3*horizon;
+    const int accel_start=6*horizon, corridor_start=accel_start+2*variables;
     Eigen::MatrixXd prediction=Eigen::MatrixXd::Zero(variables,variables);
     Eigen::MatrixXd sensitivity=Eigen::MatrixXd::Zero(3,variables);
     Eigen::VectorXd offset=Eigen::VectorXd::Zero(variables),weights(variables),target(variables);
     Eigen::Vector3d affine=Eigen::Vector3d::Zero();
     Eigen::MatrixXd D=Eigen::MatrixXd::Identity(variables,variables);
-    Eigen::MatrixXd A=Eigen::MatrixXd::Zero(240,variables);
-    Eigen::VectorXd bounds(240),d0=Eigen::VectorXd::Zero(variables);
+    const int rows=corridor_start+(horizon+1)*static_cast<int>(corridor.size());
+    Eigen::MatrixXd A=Eigen::MatrixXd::Zero(rows,variables);
+    Eigen::VectorXd bounds(rows),d0=Eigen::VectorXd::Zero(variables);
     d0.head<3>()=prev;
     Eigen::Matrix<double,4,2> signs;signs<<1.,1.,1.,-1.,-1.,1.,-1.,-1.;
     const double distance=goal.norm();
@@ -62,6 +82,13 @@ class PoseMpc {
       sensitivity=F*sensitivity; sensitivity.block<3,3>(0,3*i)+=G;
       affine=F*affine+bias;
       prediction.middleRows(3*i,3)=sensitivity;offset.segment<3>(3*i)=affine;
+      // Constrain predicted positions in the same linearized dynamics as the objective.
+      for(size_t j=0;j<corridor.size();++j) {
+        const auto& face=corridor[j];
+        const int row=corridor_start+i*corridor.size()+j;
+        A.row(row)=face.normal.transpose()*sensitivity.topRows<2>();
+        bounds(row)=face.limit-face.normal.dot(affine.head<2>());
+      }
       const Point& xy=reference.empty()?goal:reference[i];
       target.segment<3>(3*i)=Eigen::Vector3d(xy.x(),xy.y(),goal_yaw);
       weights.segment<3>(3*i)=Eigen::Vector3d(5.,5.,2.)*(i==horizon-1?3.:1.);
@@ -76,10 +103,20 @@ class PoseMpc {
       bounds.segment<2>(6*i+4).setConstant(std::max(yaw_cap(distance,goal_yaw),braking_yaw));
       nominal=step(nominal,prev);
     }
-    A.middleRows(120,60)=D;A.bottomRows(60)=-D;
+    // Dispatch also checks a held command over 2 s. Constrain its straight
+    // projection so the first control can slow down before a nearby boundary.
+    // The coordinator still checks the actual curved sweep after limiting.
+    for(size_t j=0;j<corridor.size();++j) {
+      const int row=corridor_start+horizon*corridor.size()+j;
+      A.block<1,2>(row,0)=2.*corridor[j].normal.transpose();
+      bounds(row)=corridor[j].limit;
+    }
+    A.middleRows(accel_start,variables)=D;
+    A.middleRows(accel_start+variables,variables)=-D;
     for(int i=0;i<variables;++i) {
       const double delta=i%3==2?.02:.014;
-      bounds(120+i)=delta+d0(i);bounds(180+i)=delta-d0(i);
+      bounds(accel_start+i)=delta+d0(i);
+      bounds(accel_start+variables+i)=delta-d0(i);
     }
     const Eigen::MatrixXd weighted=weights.asDiagonal()*prediction;
     // Penalize XY and angular acceleration in the same optimization.
@@ -87,27 +124,50 @@ class PoseMpc {
                                 +.001*Eigen::MatrixXd::Identity(variables,variables));
     const Eigen::VectorXd q=2.*(weighted.transpose()*(offset-target)-.2*D.transpose()*d0);
     for(int i=0;i<A.rows();++i) {const double n=A.row(i).norm();A.row(i)/=n;bounds(i)/=n;}
-    const Eigen::MatrixXd ata=A.transpose()*A;
-    double rho=1.;Eigen::LDLT<Eigen::MatrixXd> factor;
-    auto refactor=[&]() {factor.compute(H+rho*ata);};refactor();
-    Eigen::VectorXd u=Eigen::VectorXd::Zero(variables),y=Eigen::VectorXd::Zero(A.rows());
-    Eigen::VectorXd z=(A*u).cwiseMin(bounds);
+    // Mehrotra predictor-corrector for A*u + slack = bounds, slack and dual positive.
+    const Eigen::SparseMatrix<double> constraints=A.sparseView();
+    const Eigen::SparseMatrix<double> transpose=constraints.transpose();
+    Eigen::VectorXd u=Eigen::VectorXd::Zero(variables);
+    Eigen::VectorXd slack=bounds.cwiseMax(1.), dual=Eigen::VectorXd::Ones(rows);
+    // Largest step up to one that keeps every component nonnegative.
+    auto step_length=[](const Eigen::VectorXd& value,const Eigen::VectorXd& change) {
+      double alpha=1.;
+      for(int i=0;i<value.size();++i)
+        if(change(i)<0.) alpha=std::min(alpha,-value(i)/change(i));
+      return alpha;
+    };
     bool converged=false;
-    for(int iteration=0;iteration<4000;++iteration) {
+    for(int iteration=0;iteration<80;++iteration) {
       if(elapsed()>deadline_)return fail("pose MPC deadline exceeded");
-      u=factor.solve(-q+A.transpose()*(rho*z-y));
-      if(!u.allFinite())return fail("pose MPC numerical failure");
-      const Eigen::VectorXd au=A*u,relaxed=1.6*au-.6*z;
-      z=(relaxed+y/rho).cwiseMin(bounds);y+=rho*(relaxed-z);
-      if(iteration%10==0) {
-        const double primal=(au-z).lpNorm<Eigen::Infinity>();
-        const double dual=(H*u+q+A.transpose()*y).lpNorm<Eigen::Infinity>();
-        if(primal<1e-7 && dual<1e-6){converged=true;break;}
-        if(iteration>0 && iteration%50==0) {
-          const double next=std::max(.001,std::min(1000.,rho*std::sqrt((primal+1e-12)/(dual+1e-12))));
-          if(next>2.*rho || next<.5*rho){rho=next;refactor();}
-        }
+      const Eigen::VectorXd primal_error=constraints*u+slack-bounds;
+      const Eigen::VectorXd dual_error=H*u+q+transpose*dual;
+      const double gap=slack.dot(dual)/rows;
+      if(primal_error.lpNorm<Eigen::Infinity>()<1e-8 && dual_error.lpNorm<Eigen::Infinity>()<1e-6 && gap<1e-11) {
+        converged=true;break;
       }
+      const Eigen::VectorXd ratio=dual.cwiseQuotient(slack);
+      const Eigen::SparseMatrix<double> weighted_constraints=ratio.asDiagonal()*constraints;
+      Eigen::MatrixXd normal=H;
+      normal+=transpose*weighted_constraints;
+      Eigen::LDLT<Eigen::MatrixXd> factor(normal);
+      if(factor.info()!=Eigen::Success || !factor.isPositive())return fail("pose MPC numerical failure");
+      Eigen::VectorXd du,ds,dy;
+      auto direction=[&](const Eigen::VectorXd& centering) {
+        const Eigen::VectorXd rhs=(centering-dual.cwiseProduct(primal_error)).cwiseQuotient(slack);
+        du=factor.solve(transpose*rhs-dual_error);
+        ds=-primal_error-constraints*du;
+        dy=-(centering+dual.cwiseProduct(ds)).cwiseQuotient(slack);
+      };
+      // Reuse one factorization for the affine and centering directions.
+      const Eigen::VectorXd complement=slack.cwiseProduct(dual);
+      direction(complement);
+      const double affine_gap=(slack+step_length(slack,ds)*ds).dot(dual+step_length(dual,dy)*dy)/rows;
+      const double centering=std::pow(affine_gap/gap,3)*gap;
+      const Eigen::VectorXd corrected=(complement+ds.cwiseProduct(dy)).array()-centering;
+      direction(corrected);
+      const double primal_step=.995*step_length(slack,ds), dual_step=.995*step_length(dual,dy);
+      u+=primal_step*du;slack+=primal_step*ds;dual+=dual_step*dy;
+      if(!u.allFinite() || !slack.allFinite() || !dual.allFinite() || slack.minCoeff()<=0. || dual.minCoeff()<=0.)return fail("pose MPC numerical failure");
     }
     if(!converged || (A*u-bounds).maxCoeff()>1e-6)return fail("pose MPC did not converge");
     PoseMpcResult result;Eigen::Vector3d p=Eigen::Vector3d::Zero();result.poses.push_back(p);
@@ -125,5 +185,6 @@ class PoseMpc {
   }
  private:
   double deadline_;
+  const int horizon;
 };
 } // namespace local_planner

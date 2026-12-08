@@ -5,9 +5,10 @@
 Build `bash scripts/build_navigation_interfaces.sh` on PC and Orin once, then use
 the usual desktop Start Astribot and manual Orin command:
 `bash ~/ros2_ws/src/local_planner/scripts/run_orin_dispatch.sh --avoid-obstacles --basic-control`.
-The Python pipeline uses direct-goal XY/yaw MPC without a candidate selector.
-The compatibility obstacle mode consumes native front clouds only for collision
-stopping; obstacle constraints in the optimizer are deferred. Use the
+The pose MPC tracks the goal directly using the native front cloud. It adds the 0.30 m
+chassis radius and the 0.01 m radius of each supported LiDAR obstacle for a 0.31 m
+center-to-center clearance. At the closest approach certified by an obstacle disk covering the target, the planner
+stops and returns action success with the remaining XY distance. Use the
 explicit `--ignore-lidar` alternative only for an obstacle-free diagnostic.
 See the README's point-cloud obstacle section for filtering, clearance,
 blocked-goal behavior and visualization. Neither launch choice starts an SDK
@@ -61,7 +62,9 @@ the desktop session. Never run two `/cmd_vel` publishers.
 
 The Python coordinator emits one compact diagnostic line per second, and immediately
 on phase/owner/error transitions:
-`[local+planner]: {cmd_vel} [0.100,0.000,0.000], status{drive; C++ MPC tracking}`.
+`[local+planner]: {cmd_vel} [0.100,0.000,0.000], status{have a goal x:0.093 y:0.449 (map, m); drive; C++ MPC tracking}`.
+The goal coordinates are the requested map position in metres. Replacing the
+target updates the line immediately, even if the phase and reason stay the same.
 Values are commanded `[vx, vy, wz]` in m/s, m/s and rad/s, not measured motion.
 ROS launch may prepend its process label. Startup and event logs remain available.
 The launcher appends stdout and stderr to `/tmp/astribot-local-planner.log` on
@@ -193,12 +196,19 @@ and aligning the RViz goal yaw simultaneously. Both map-position error <=0.03 m
 and wrapped yaw error <=0.05 rad are required for completion. Translation speed
 is limited to min(0.1, 0.6 * distance_m) m/s, with zero inside 3 cm; yaw correction
 continues at up to 0.15 rad/s in joint pose MPC. Cached MPC velocities are rotated from their request
-chassis frame into the current chassis frame. Crossing the position tolerance
-does not switch phases or discard the optimizer result. The bounded reverse-test
+chassis frame into the current chassis frame. Inside the position tolerance,
+the coordinator switches to final yaw alignment. The bounded reverse-test
 mode retains its original heading and distance behavior.
 
-The Python library backend and native C++ coordinator retain `rotate_to_goal`
-before driving: turn in place toward the selected position, within 0.05 rad.
+The Python library follower tracks its map-frame lookahead with body-frame
+forward and lateral velocity (up to 0.05 m/s) while turning toward the RViz
+goal yaw (up to 0.1 rad/s). Inside the 3 cm position tolerance it finishes
+any remaining yaw in place. The Python MPC coordinator uses the same final
+rotation stage. The Orin dispatch launch reads the backend from the source
+YAML. With `planner_backend: library`, `twoWayDrive: true` allows signed
+body-frame translation. With `false`, the follower faces the goal first and
+drives forward. Both modes finish at the requested map yaw. The native C++ coordinator retains its initial
+turn toward the selected position.
 
 Maximum local-goal distance is 3 m. The staged backend turns command zero translation and at
 most 0.1 rad/s. Selecting a replacement goal resets predictions and pending
@@ -213,17 +223,19 @@ The compiled `src/astribotCoordinator.cpp` owns goal stages and command checks;
 path following. Python source and tests remain available for debugging; both
 implementations use the same contracts and have no planner IMU subscriptions.
 
-Both MPC variants use a 2 s horizon (20 × 0.1 s). In normal Python MPC,
-`pose_mpc.hpp` jointly optimizes body vx/vy/yaw-rate in a 60-variable QP.
+Normal RViz navigation uses the pose MPC. Set `mpc_prediction_steps` in
+`config/astribot.yaml` to an integer from 1 to 100. Each step spans 0.1 s.
+The example setting of 40 steps gives a 4 s horizon. The coordinator and
+solver load the same value at startup. The legacy XY solver uses 20 steps.
+`pose_mpc.hpp` jointly optimizes body vx/vy/yaw-rate at every future step.
 Each solve linearizes holonomic SE(2) dynamics about the previous published body
 velocity rollout. The returned path is the nonlinear rollout of optimized
 controls, with an orientation at every pose. This is one sequential-QP step per
-request, not an exact nonlinear optimizer. The goal itself supplies the XY
-reference; cloud checks can stop a rollout but do not select a detour. Explicit reverse tests retain the XY solver plus
-proportional yaw, and native C++ retains staged yaw. Eigen
-ADMM solves a convex quadratic objective with linear constraints; this is an
-independent implementation, not the OSQP library. Mathematical reference:
-[ADMM QP formulation](https://osqp.org/docs/solver/index.html).
+request. The pose MPC uses a primal-dual interior-point solver for the convex
+QP. Nearby returns contribute a proximity cost and the closest obstacle supplies
+a tangent constraint. The full rollout is checked against retained cloud points.
+Explicit reverse tests retain the XY solver with ADMM and proportional yaw.
+The native C++ coordinator retains staged yaw.
 Its speed bound is `|vx| + |vy| <= 0.1 m/s`; diagonal speed is therefore lower.
 Component acceleration is at most 0.14 m/s². The library follower remains at
 0.05 m/s. The owner independently applies its final velocity/acceleration limits.
@@ -243,7 +255,7 @@ limited. The initial tuning is software-tested, not hardware-qualified.
 
 `MpcRequest.plan_yaw`, `goal_yaw` (radians relative to the request chassis), and
 `previous_yaw_rate` (rad/s) explicitly select pose planning. Pose mode routes
-obstacle-bearing requests through direct-goal MPC and validates the resulting
+obstacle-bearing requests through corridor-constrained MPC and validates the resulting
 rollout against the full cloud afterward. A blocked result contains one identity pose and zero Twist.
 Both hosts need a full `scripts/build.sh` build for
 the new request layout; the action interface is unchanged. The coordinator
@@ -305,7 +317,7 @@ shadow; `--dispatch` still explicitly selects `/cmd_vel`.
 
 **Python collision-stop checks are enabled by default** with
 `python_collision_checks_enabled: true` and `collision_lidar: front` in
-`config/astribot.yaml`. Front-cloud obstacles feed post-solve MPC checks (or the library scan),
+`config/astribot.yaml`. Front-cloud obstacles constrain the pose MPC (or feed the library scan),
 invalidate unsafe predictions, and stop unsafe translation or in-place turns.
 Status reports `collision_checks_enabled: true` and, during a goal,
 `collision_topic: /sdk/astribot_lidar/front_scan`.
@@ -350,13 +362,13 @@ Finite sensor returns with range ≥0.05 m are transformed to chassis coordinate
 Empty/all-invalid clouds are rejected. Retained obstacle heights are 0.03–1.8 m,
 radial distances 0.30–4 m; the inner radius removes nominal chassis self-returns.
 The library path lattice radius is fixed at 0.55 m. Joint XY/yaw MPC uses a
-direct goal reference and post-solve 0.40 m centre clearance, with every
+direct goal objective with a local nearest-obstacle penalty and 0.31 m centre clearance, with every
 retained point checked against entire rollout segments and held-Twist arcs.
 The legacy XY-only solver still uses up to 24 nearby separating half-plane
 constraints. A new cloud rechecks cached
-predictions. The actually dispatched MPC command is checked at 0.40 m through
+predictions. The actually dispatched MPC command is checked at 0.31 m through
 the owner's 0.2 s command lifetime, including after acceleration limiting.
-An additional 0.40 m / 2 s commanded-sweep check covers both backends and turns.
+An additional 0.31 m / 2 s commanded-sweep check covers both backends and turns.
 
 These are nominal chassis-only checks. Sensor blind spots, dropped returns, low
 obstacles, slopes/drop-offs, extended arms, sensor/pose error and braking distance

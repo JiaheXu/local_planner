@@ -60,7 +60,7 @@ def test_turning_slows_translation_and_caps_yaw():
     assert vx == 0. and wz == .1 and not arrived
 
 
-@pytest.mark.parametrize('obstacle', [[.45, 0.], [.2, .2], [.1, -.3]])
+@pytest.mark.parametrize('obstacle', [[.35, 0.], [.2, .2], [.1, -.3]])
 def test_swept_command_stops_before_footprint_hits_obstacle(obstacle):
     from local_planner_core import collision_free
     assert not collision_free(.05, 0., np.array([obstacle]))
@@ -210,7 +210,8 @@ def test_cancelling_rotation_clears_target():
 
 def test_rotation_collision_check_covers_chassis_circle():
     from local_planner_core import collision_free
-    assert not collision_free(0., .1, np.array([[0., -.35]]))
+    assert not collision_free(0., .1, np.array([[0., -.30]]))
+    assert collision_free(0., .1, np.array([[0., -.301]]))
     assert collision_free(0., .1, np.array([[0., -.6]]))
 
 

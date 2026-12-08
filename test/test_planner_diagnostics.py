@@ -18,7 +18,7 @@ def test_reports_one_compact_command_and_status_line():
     lines=[]
     PlannerDiagnostics(lines.append).emit(10., **sample())
     assert lines == ['[local+planner]: {cmd_vel} [-0.030,0.000,0.000], '
-                     'status{drive; C++ MPC tracking}']
+                     'status{have a goal x:-0.100 y:0.000 (map, m); drive; C++ MPC tracking}']
 
 
 def test_throttles_steady_state_but_reports_transition_immediately():
@@ -27,6 +27,10 @@ def test_throttles_steady_state_but_reports_transition_immediately():
     count=len(lines)
     report.emit(10.1, **data)
     assert len(lines)==count
+    data['goal'] = (.42, -.03)
+    report.emit(10.15, **data)
+    assert len(lines) == count + 1 and 'x:0.420 y:-0.030' in lines[-1]
+    data['goal'] = None
     data['status'].update(active=False,phase='idle',reason='C++ MPC command expired')
     report.emit(10.2, **data)
     assert len(lines)>count and 'idle; waiting for next goal' in lines[-1]
@@ -41,12 +45,21 @@ def test_missing_inputs_are_readable_and_do_not_claim_ready():
         owner={}, nav={'navigation_error':'waiting for odometry'}, goal=None,
         lidar_age_ms=None,owner_age_ms=None)
     output='\n'.join(lines)
-    assert lines == ['[local+planner]: {cmd_vel} n/a, status{idle; waiting for odometry}']
+    assert lines == ['[local+planner]: {cmd_vel} n/a, status{idle; waiting for next goal; waiting for odometry}']
+
+
+def test_pending_goal_shows_map_target_before_navigation_is_ready():
+    lines = []
+    data = sample()
+    data['status'].update(active=False, phase='idle')
+    PlannerDiagnostics(lines.append).emit(10., **data)
+    assert 'have a goal x:-0.100 y:0.000 (map, m); waiting for navigation' in lines[0]
 
 
 def test_rearmed_owner_does_not_display_old_owner_failure_as_current():
     lines=[]
     data=sample()
+    data['goal'] = None
     data['status'].update(active=False, phase='idle',
         reason='automatic base owner must be armed with fresh hardware feedback')
     PlannerDiagnostics(lines.append).emit(10., **data)
@@ -58,6 +71,7 @@ def test_completed_cancelled_or_failed_goals_do_not_look_permanently_stopped():
                    'C++ MPC result missing: first result after goal/phase reset'):
         lines=[]
         data=sample()
+        data['goal'] = None
         data['status'].update(active=False, phase='idle', reason=reason, command=[0.,0.,0.])
         PlannerDiagnostics(lines.append).emit(10., **data)
         assert lines == ['[local+planner]: {cmd_vel} [0.000,0.000,0.000], '
@@ -68,7 +82,8 @@ def test_completed_cancelled_or_failed_goals_do_not_look_permanently_stopped():
 def test_disabled_owner_shows_current_reason():
     lines=[]
     data=sample()
+    data['goal'] = None
     data['status'].update(active=False, phase='idle', reason='idle')
     data['owner'].update(armed=False, mode='HOLD', reason='publisher_conflict_or_missing')
     PlannerDiagnostics(lines.append).emit(10., **data)
-    assert 'status{idle; base disabled (publisher_conflict_or_missing)}' in lines[0]
+    assert 'status{idle; waiting for next goal; base disabled (publisher_conflict_or_missing)}' in lines[0]

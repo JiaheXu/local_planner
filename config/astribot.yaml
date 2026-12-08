@@ -2,12 +2,23 @@
   ros__parameters:
     # Drive-stage backend. Both backends retain initial/final in-place rotations.
     planner_backend: mpc
+    # Pose MPC horizon in 0.1 s steps. Read by planner and coordinator at startup.
+    mpc_prediction_steps: 40
     # Front only: rear timing must not affect goal selection or execution.
     # Explicit rear or auto modes remain available on restart.
     collision_lidar: front
     # Use front-cloud obstacles in Python planning and command collision gates.
     # C++ always retains its collision checks.
     python_collision_checks_enabled: true
+    # XY disks in metres. A collision occurs when the center distance is <= their summed radii.
+    chassis_clearance_m: 0.30
+    lidar_obstacle_radius_m: 0.01
+    # Require one other front LiDAR return within this 3D distance in the same scan.
+    # Zero disables singleton removal. This is independent of the obstacle disk radius.
+    front_lidar_neighbor_radius_m: 0.05
+    # Soft MPC proximity cost beyond the hard collision radius, in metres.
+    route_obstacle_margin_m: 0.30
+    route_obstacle_cost_weight: 4.0
     vehicleFrame: astribot_viz_chassis
     requireStampedGoal: true
     # URDF chassis collision cylinder radius=0.30 m; use fixed lattice radius=0.55 m.
@@ -15,7 +26,8 @@
     vehicleWidth: 0.6
     sensorOffsetX: 0.0
     sensorOffsetY: 0.0
-    twoWayDrive: false
+    # Library mode: true allows reverse while tracking goal yaw; false faces the goal before driving forward.
+    twoWayDrive: true
     laserVoxelSize: 0.03
     checkObstacle: true
     checkRotObstacle: true

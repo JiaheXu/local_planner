@@ -48,6 +48,8 @@ class AstribotCoordinator : public rclcpp::Node {
       :Node("astribot_local_planner",options),monotonic_(std::move(monotonic)) {
     dispatch_=declare_parameter<bool>("dispatch",false);
     backend_=declare_parameter<std::string>("planner_backend","mpc");
+    const bool two_way=declare_parameter<bool>("twoWayDrive",false);
+    sequence_.two_way=backend_=="library" && two_way;
     mode_=declare_parameter<std::string>("collision_lidar","front");
     check(backend_=="mpc"||backend_=="library","planner_backend must be mpc or library");
     check(mode_=="front"||mode_=="rear"||mode_=="auto","collision_lidar must be front, rear or auto");
@@ -261,7 +263,7 @@ class AstribotCoordinator : public rclcpp::Node {
           if(!astribot::collision_free(v.x(),v.y(),0.,points_,.55,.2)){
             v.setZero();reset_mpc();session_.reason="blocked: dispatched MPC clearance";}
         }else if(!session_.valid(t)){check(t-started_<=.5,"local path stale/missing");}
-        else{const Point cmd=astribot::follow(session_.goal,pose,session_.path);v.x()=cmd.x();w=cmd.y();}
+        else{const Point cmd=astribot::follow(session_.goal,pose,session_.path,sequence_.two_way);v.x()=cmd.x();w=cmd.y();}
       }else session_.reason=sequence_.phase;
       if(session_.active&&!astribot::collision_free(v.x(),v.y(),w,points_)){
         v.setZero();w=0.;reset_mpc();session_.reason="blocked: "+SIDE[selected_]+" collision envelope";}

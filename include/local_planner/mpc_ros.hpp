@@ -5,6 +5,7 @@
 #include "local_planner/msg/mpc_request.hpp"
 #include "local_planner/msg/mpc_result.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "rcl_interfaces/msg/parameter_descriptor.hpp"
 
 namespace local_planner {
 // Stateless requests carry goal epochs and previous *accepted* commands.
@@ -14,11 +15,25 @@ class MpcRos {
  public:
   explicit MpcRos(const rclcpp::Node::SharedPtr& node) : node_(node) {
     frame_=node_->declare_parameter<std::string>("vehicleFrame", "astribot_viz_chassis");
-    cloud_pose_solver_.reset(new CloudPoseMpc());
+    rcl_interfaces::msg::ParameterDescriptor startup_only;
+    startup_only.read_only=true;
+    const double chassis_radius=node_->declare_parameter<double>("chassis_clearance_m",kCloudMpcClearanceM,startup_only);
+    const double obstacle_radius=node_->declare_parameter<double>("lidar_obstacle_radius_m",0.,startup_only);
+    if (!(chassis_radius>0. && obstacle_radius>=0. && chassis_radius+obstacle_radius<=4.))
+      throw std::invalid_argument("invalid chassis or LiDAR obstacle radius");
+    const double clearance=chassis_radius+obstacle_radius;
+    ObstacleCost cost;
+    cost.margin=node_->declare_parameter<double>("route_obstacle_margin_m",cost.margin,startup_only);
+    cost.weight=node_->declare_parameter<double>("route_obstacle_cost_weight",cost.weight,startup_only);
+    const auto steps=node_->declare_parameter<int64_t>("mpc_prediction_steps",20,startup_only);
+    cloud_pose_solver_.reset(new CloudPoseMpc(.04,clearance,cost,steps));
+    RCLCPP_INFO(node_->get_logger(), "Pose MPC horizon: %d steps at 0.1 s (%.1f s)",
+                static_cast<int>(steps), .1*steps);
     result_=node_->create_publisher<msg::MpcResult>("/mpc_result", 1);
     request_=node_->create_subscription<msg::MpcRequest>("/mpc_request", 1,
       [this](msg::MpcRequest::ConstSharedPtr request) { receive(*request); });
-    RCLCPP_INFO(node_->get_logger(), "Direct-goal XY+yaw MPC: no path selector; cloud stop checks only; proposals only");
+    RCLCPP_INFO(node_->get_logger(), "Cloud MPC chassis radius %.4f m + LiDAR obstacle radius %.4f m = clearance %.4f m (direct pose MPC)",
+                chassis_radius,obstacle_radius,clearance);
   }
  private:
   void receive(const msg::MpcRequest& request) {

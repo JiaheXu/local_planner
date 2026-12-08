@@ -38,7 +38,7 @@ The original library backend remains selectable. MPC is C++. For current
 debugging, the default ROS coordinator is Python; `--cpp` selects the updated
 native coordinator explicitly.
 
-## Direct-goal MPC and point-cloud stop checks
+## Obstacle-constrained pose MPC
 
 On Orin use `scripts/run_orin_dispatch.sh --avoid-obstacles --basic-control`.
 This reads native `/livox/lidar_front` directly on domain 25; collision data
@@ -49,24 +49,44 @@ nodes, locks or vendor environment setup.
 
 The cloud is transformed into the chassis frame; finite usable returns at
 0.03–1.8 m height and 0.30–4 m radius are projected into XY. Floor, body and
-invalid returns are excluded. Every retained XY return participates; it is
+invalid returns are excluded. For the front cloud, each remaining return must
+have another return within `front_lidar_neighbor_radius_m` (0.05 m) in 3D in
+the same scan. Set this radius to zero to disable singleton removal. An enabled
+filter that finds no supported points yields unknown clearance and blocks motion.
+Sparse real objects can lose their only return. Every retained XY return participates; it is
 not compressed into nearest-return LaserScan bins or the legacy nearest-24 QP.
-The Python pipeline requests direct-goal XY+yaw MPC. It does not load candidate
-paths, select a detour, or pass an intermediate XY reference to the optimizer.
-Obstacle constraints in the optimization are deferred. The existing point cloud
-is used only for post-solve and dispatch collision-stop checks at 0.40 m from the chassis centerline.
-Simultaneous yaw control and near-goal speed reduction remain enabled.
-Full-cloud segment checks validate the actual nonlinear rollout and dispatched
-motion, including changes introduced by smoothing and command limiting.
+Set `mpc_prediction_steps` in `config/astribot.yaml` to tune the pose MPC horizon.
+Each step predicts 0.1 s. The configured 40 steps predict 4 s and return 41 poses
+including the current pose. Both nodes read this integer (1–100) on startup.
+YAML-only tuning needs a planner restart. Longer horizons must still meet the
+40 ms solve deadline. At each
+prediction knot it linearizes a squared nearest-obstacle clearance penalty
+about a nominal position toward the goal. The penalty grows inside the soft
+margin. A nearby obstacle supplies a tangent constraint, and exact checks
+against every retained return validate the rollout and held commands.
+The coordinator checks the limited command against the latest cloud.
 
-A blocked rollout publishes zero velocity and keeps the action goal pending for
-replanning. It cannot find a route around a blocking obstacle. There is no global route search and no guarantee
-of avoiding unseen obstacles, drop-offs, or protecting extended arms outside
-the nominal footprint. The design targets stationary indoor obstacles.
-The separate legacy `library` backend retains its path assets; Python MPC does
-not use them. Raw Livox intensity is not interpreted as terrain height.
-The compatibility flag `--avoid-obstacles` now enables collision stopping only;
-it does not enable detour planning. `--ignore-lidar` disables those cloud checks.
+MPC can hold at a local obstruction. It finishes an occupied goal as
+`closest reachable point` when the remaining distance is within 5 mm of the
+geometric lower bound imposed by a retained obstacle disk. Other collision
+holds keep the goal active for replanning.
+A retained return at or within 0.31 m of the chassis center commands an immediate
+hold. The stationary estimate flags retained returns from the 0.30 m physical
+self-filter radius through the 0.31 m clearance boundary. Predicted motion checks
+compare retained returns against each future chassis center.
+Occluded obstacles, drop-offs, and extended arms are outside this model.
+`--ignore-lidar` selects the direct-goal diagnostic. The separate library
+backend uses its precomputed path assets.
+
+The Orin boot planner reads `config/astribot.yaml` in its **source checkout** at
+each start. The MPC, coordinator command checks and footprint-clearance topic
+add `chassis_clearance_m` (0.30 m) and `lidar_obstacle_radius_m` (0.01 m per
+retained return). Touching disks count as a collision at 0.31 m center distance.
+During a collision hold the planner publishes `state: stopped for collision` and a detailed reason.
+Set `route_obstacle_margin_m` (0.30 m) and `route_obstacle_cost_weight` (4.0)
+to tune the MPC proximity penalty. Weight zero disables the soft penalty.
+Changing these settings requires restarting only the planner. The chassis self-filter uses the physical
+0.30 m body radius independently. Collision checks use all retained LiDAR points.
 
 `/cocomatrix/local_planner/obstacles` provides a map-frame visualization of the
 projected points. Display traffic is capped at 5,000 sampled points and 2 Hz;
@@ -141,7 +161,7 @@ not subscribe to LiDAR IMU. FAST-LIO still uses IMU independently.
 Collision input defaults to **front only** (`collision_lidar: front` in
 `config/astribot.yaml`): `/sdk/astribot_lidar/front_scan`. Python collision
 stopping is enabled (`python_collision_checks_enabled: true`): front obstacles
-gate translation and in-place turns after direct-goal MPC. Rear data
+shape the MPC trajectory and gate translation and in-place turns. Rear data
 cannot select a different source or block a goal. Explicit `collision_lidar: rear`
 selects rear only; `auto` enables front-preferred selection with rear fallback
 at a new goal. Rebuild/restart after changing this configuration.

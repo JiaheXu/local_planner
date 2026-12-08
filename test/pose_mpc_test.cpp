@@ -5,6 +5,16 @@ using namespace local_planner;
 void check(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
 int main() {
   PoseMpc solver;
+  for(int steps : {1, 12, 40}) {
+    auto result=PoseMpc(.5,steps).solve({.3,0.},.1,Point::Zero(),0.);
+    check(result.success && result.controls.size()==size_t(steps) && result.poses.size()==size_t(steps+1),
+          "pose rollout follows configured step count");
+  }
+  for(auto steps : {INT64_C(0), INT64_C(-1), INT64_C(101), INT64_MAX}) {
+    try { PoseMpc invalid(.04,steps); }
+    catch(const std::invalid_argument&) { continue; }
+    throw std::runtime_error("invalid prediction step count accepted");
+  }
   Points reference(20,Point(0.,.2));
   auto guided=solver.solve({1.,0.},.4,{0.,0.},0.,reference);
   check(guided.success && guided.velocity.y()>.001 && std::abs(guided.velocity.x())<.001,
@@ -14,6 +24,12 @@ int main() {
         "reject incomplete reference horizon");
   reference[4].x()=NAN;
   check(!solver.solve({1.,0.},0.,{0.,0.},0.,reference).success,"reject invalid reference sample");
+  // An obstacle face must bind the QP even with the goal beyond that face.
+  auto constrained=solver.solve({1.,0.},0.,Point::Zero(),0.,{},{{Point::UnitX(),.055}});
+  check(constrained.success,"obstacle-constrained pose QP feasible");
+  for(const auto& p:constrained.poses)
+    check(p.x()<=.055001,"position half-plane binds every planned knot");
+  check(constrained.poses.back().x()>.05,"constrained MPC approaches the bound");
   auto far=solver.solve({.5,.2},1.,{0.,0.},0.);
   check(far.success,far.error.c_str());
   check(far.velocity.norm()>0. && far.yaw_rate>0.,"translate and turn together");

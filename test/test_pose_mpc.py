@@ -6,9 +6,9 @@ from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Path
 
 
-def trajectory(yaw_rate=.02):
+def trajectory(yaw_rate=.02, steps=20):
     path=Path();p=np.zeros(3)
-    for i in range(21):
+    for i in range(steps+1):
         item=PoseStamped();item.pose.position.x=float(p[0]);item.pose.position.y=float(p[1])
         item.pose.orientation.z=math.sin(p[2]/2);item.pose.orientation.w=math.cos(p[2]/2)
         path.poses.append(item)
@@ -17,11 +17,15 @@ def trajectory(yaw_rate=.02):
     return path,command
 
 
-def test_pose_prediction_validates_rotating_body_velocities():
+@pytest.mark.parametrize('steps', [1, 20, 40, 100])
+def test_pose_prediction_validates_rotating_body_velocities(steps):
     from pose_mpc import validate_pose_prediction
-    path,command=trajectory()
-    yaw=validate_pose_prediction(path,command,(0.,0.,0.))
-    assert yaw[-1]==pytest.approx(.04)
+    path,command=trajectory(steps=steps)
+    yaw=validate_pose_prediction(path,command,(0.,0.,0.),steps)
+    assert yaw[-1]==pytest.approx(.002*steps)
+    path.poses.pop()
+    with pytest.raises(ValueError, match='horizon'):
+        validate_pose_prediction(path,command,(0.,0.,0.),steps)
 
 
 @pytest.mark.parametrize('bad',['yaw_command','quaternion','angular_jump','xy_command','nan'])

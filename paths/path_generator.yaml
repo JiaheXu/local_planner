@@ -1,0 +1,17 @@
+# Loaded automatically by path_generator.py. All angles are in degrees and lengths in metres.
+trajectory:
+  angle_step_deg: 9.0         # Seven branches span -27 to +27 degrees at the first radius.
+  branch_angle_scale: 0.65    # Second and third angular increments use scale and scale squared.
+  branches_per_stage: 7       # C++ expects 7 groups and 7^3 = 343 paths.
+  branch_radii_m: [1.0, 2.0, 3.0]
+  sample_spacing_m: 0.01      # Maximum radial distance between successive samples.
+  end_knot_spacing_m: 0.001   # Repeat the final angle this far before the endpoint.
+
+# Keep these settings in sync with the collision lookup constants in src/localPlanner.cpp.
+collision_grid:
+  voxel_size_m: 0.02
+  search_radius_m: 0.55
+  offset_x_m: 3.2
+  offset_y_m: 4.5
+  cells_x: 161
+  cells_y: 451

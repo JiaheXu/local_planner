@@ -181,10 +181,13 @@ def test_inactive_arrival_cannot_change_goal_or_obstacles(monkeypatch,valid,sele
     import local_planner_node as module
     streams=inputs()
     streams[selected].receive(cloud(),now=10.)
+    reports=[]
     state=NS(collision_inputs=streams,selected_lidar=selected,points=streams[selected].points,
+             publish_footprint_clearance=lambda: reports.append('front'),
              session=NS(goal=(1.,0.)),cloud_stamp=streams[selected].stamp)
     monkeypatch.setattr(module.time,'monotonic',lambda:10.01)
     module.LocalPlanner.cloud(state,cloud(xyz=None if valid else [[0.,0.,0.]]),other)
+    assert reports == (['front'] if other == 'front' else [])
     assert state.selected_lidar==selected and state.session.goal==(1.,0.)
     assert state.points is streams[selected].points and state.cloud_stamp==1_000_000_000
 
