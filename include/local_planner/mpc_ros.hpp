@@ -42,6 +42,9 @@ class MpcRos {
     response.header=request.header; response.epoch=request.epoch;
     const int64_t stamp=rclcpp::Time(request.header.stamp).nanoseconds();
     const double age=(node_->now()-rclcpp::Time(request.sent_at)).seconds();
+    RCLCPP_INFO(node_->get_logger(),
+                "MPC timing request_id=%lld entry_age_ms=%.2f obstacles=%zu",
+                static_cast<long long>(stamp), 1000.*age, request.obstacles.size());
     if (request.header.frame_id!=frame_ || stamp<=last_stamp_ || !request.epoch
         || !std::isfinite(age) || age<-.05 || age>.15 || request.obstacles.size()>500000
         || request.goal.z!=0. || request.previous_velocity.z!=0.) {
@@ -69,6 +72,12 @@ class MpcRos {
         pose.pose.orientation.z=std::sin(p.z()/2.);pose.pose.orientation.w=std::cos(p.z()/2.);
         response.path.poses.push_back(pose);
       }
+      if(!response.success||response.blocked) RCLCPP_WARN(node_->get_logger(),
+                  "MPC result request_id=%lld mode=pose success=%s blocked=%s solve_ms=%.3f poses=%zu command=(%.5f,%.5f,%.5f) reason=%s",
+                  static_cast<long long>(stamp),response.success?"true":"false",
+                  response.blocked?"true":"false",response.solve_ms,response.path.poses.size(),
+                  response.command.linear.x,response.command.linear.y,response.command.angular.z,
+                  response.error.empty()?"none":response.error.c_str());
       result_->publish(response);return;
     }
     Points points;
@@ -89,6 +98,12 @@ class MpcRos {
       pose.pose.position.x=xy.x(); pose.pose.position.y=xy.y();
       response.path.poses.push_back(pose);
     }
+    if(!response.success||response.blocked) RCLCPP_WARN(node_->get_logger(),
+                "MPC result request_id=%lld mode=xy success=%s blocked=%s solve_ms=%.3f poses=%zu command=(%.5f,%.5f,%.5f) reason=%s",
+                static_cast<long long>(stamp),response.success?"true":"false",
+                response.blocked?"true":"false",response.solve_ms,response.path.poses.size(),
+                response.command.linear.x,response.command.linear.y,response.command.angular.z,
+                response.error.empty()?"none":response.error.c_str());
     result_->publish(response);
   }
   rclcpp::Node::SharedPtr node_;

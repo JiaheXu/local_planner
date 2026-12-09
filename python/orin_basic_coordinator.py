@@ -4,7 +4,8 @@ from rclpy.duration import Duration
 from rclpy.qos import QoSProfile
 from geometry_msgs.msg import Twist
 from local_planner_node import LocalPlanner
-from goal_action_server import GoalActionServer
+from orin_goal_coordinator import GoalCoordinator
+from rclpy.executors import SingleThreadedExecutor
 
 
 class BasicPlanner(LocalPlanner):
@@ -14,7 +15,6 @@ class BasicPlanner(LocalPlanner):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.auto_base_enable = None  # The enable service lives on PC domain 0.
-        self.goal_actions = GoalActionServer(self)
 
     def create_publisher(self, cls, topic, qos_profile, **kwargs):
         if cls is Twist and topic == '/cmd_vel':
@@ -31,12 +31,19 @@ class BasicPlanner(LocalPlanner):
 def main():
     rclpy.init()
     node = BasicPlanner()
+    coordinator = GoalCoordinator(node)
+    node.goal_actions = coordinator.navigation
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    executor.add_node(coordinator)
     try:
-        rclpy.spin(node)
+        executor.spin()
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:
         node.goal_actions.close()
+        executor.shutdown()
+        coordinator.destroy_node()
         node.destroy_node()
         rclpy.try_shutdown()
 

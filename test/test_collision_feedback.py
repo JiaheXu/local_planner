@@ -112,7 +112,7 @@ def test_front_only_checks_only_front_publishers(rear_healthy):
 
 
 @pytest.mark.parametrize('mode,expected',[(None,{'front'}),('front',{'front'}),
-                                        ('rear',{'rear'}),('auto',{'front','rear'})])
+                                        ('rear',{'rear'}),('auto',{'front','rear'}),('both',{'front','rear'})])
 def test_python_subscribes_only_to_configured_clouds(mode,expected,monkeypatch):
     import rclpy
     from rclpy.context import Context
@@ -125,6 +125,9 @@ def test_python_subscribes_only_to_configured_clouds(mode,expected,monkeypatch):
         overrides=[] if mode is None else [Parameter('collision_lidar',value=mode)]
         node=LocalPlanner(context=context,parameter_overrides=overrides)
         topics={subscription.topic_name for subscription in node.subscriptions}
+        for sub in node.subscriptions:
+            if sub.topic_name in (LIDAR_TOPICS['front'][0], LIDAR_TOPICS['rear'][0]):
+                assert sub.qos_profile.depth == 1
         assert {side for side,(topic,) in LIDAR_TOPICS.items() if topic in topics}==expected
         assert node.dispatch is False
     finally:

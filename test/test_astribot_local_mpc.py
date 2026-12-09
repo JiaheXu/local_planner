@@ -27,7 +27,7 @@ def boundary(monkeypatch):
     transport = SimpleNamespace(publish=lambda msg: None)
     commands = []
     state = SimpleNamespace(backend='mpc', mpc_prediction_steps=20, chassis_clearance_m=.30, mpc_epoch=1, mpc_last_stamp=0,
-        selected_lidar='front', collision_checks_enabled=True, collision_inputs={}, nav=SimpleNamespace(stamp=1_000_000_000),
+        selected_lidar='front', collision_checks_enabled=True, collision_inputs={}, nav=SimpleNamespace(stamp=1_000_000_000, received=10.),
         mpc_received=-float('inf'), mpc_wait_started=10., mpc_wait_reason='first result',
         mpc_velocity=(0.,0.), mpc_solve_ms=None,
         mpc_requests={1000000000: ((0.,0.,0.),10.,1,(0.,0.))},

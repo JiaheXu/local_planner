@@ -29,10 +29,16 @@ def test_orin_launch_exposes_mode_and_native_front_cloud():
     from launch.utilities import perform_substitutions
     planner_nodes=[n for n in nodes if isinstance(n,Node)]
     assert len(planner_nodes) == 2
-    coordinator=planner_nodes[1]
-    coordinator._perform_substitutions(context)
-    remaps=dict(coordinator.expanded_remapping_rules)
+    planner=planner_nodes[1]
+    planner._perform_substitutions(context)
+    remaps=dict(planner.expanded_remapping_rules)
+    assert '/cocomatrix/local_planner/navigate' not in remaps
     assert remaps['/sdk/astribot_lidar/front_scan']=='/livox/lidar_front'
+    assert remaps['/sdk/astribot_lidar/back_scan']=='/livox/lidar_back'
+    import yaml
+    params=yaml.safe_load((ROOT/'config/astribot.yaml').read_text())
+    assert params['/astribot_orin_coordinator']['ros__parameters']['collision_lidar']=='both'
+    assert params['/astribot_orin_planner']['ros__parameters']['collision_lidar']=='both'
     assert remaps['/astribot/local_planner/obstacles']=='/cocomatrix/local_planner/obstacles'
     assert remaps['/fast_lio/chassis/odometry']=='/cocomatrix/local_planner/chassis_odometry'
 

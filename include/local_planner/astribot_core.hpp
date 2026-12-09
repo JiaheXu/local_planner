@@ -277,7 +277,8 @@ struct PathSession {
   bool valid(double now) const { return active && within(now-received,0,.3); }
 };
 inline Point follow(const Point &goal,const Pose &pose,const Path &path,bool two_way=false) {
-  if ((goal-pose.head<2>()).norm()<=.03 || path.size()<2) return Point::Zero();
+  const double remaining=(goal-pose.head<2>()).norm();
+  if (remaining<=.03 || path.size()<2) return Point::Zero();
   size_t nearest=0;
   double distance=std::numeric_limits<double>::infinity();
   for (size_t i=0;i<path.size();++i) {
@@ -292,6 +293,8 @@ inline Point follow(const Point &goal,const Pose &pose,const Path &path,bool two
   double angle=std::atan2(local.y(),local.x());
   const bool reverse=two_way && local.x()<0.;
   if(reverse) angle=std::atan2(-local.y(),-local.x());
-  return Point(std::abs(angle)<=.35 ? (reverse ? -.05 : .05) : 0.,std::max(-.1,std::min(.1,angle)));
+  const double speed=remaining<=.20 ? .10 : .20;
+  return Point(std::abs(angle)<=.35 && local.squaredNorm()>1e-24 ? (reverse ? -speed : speed) : 0.,
+               std::max(-.1,std::min(.1,angle)));
 }
 }  // namespace astribot

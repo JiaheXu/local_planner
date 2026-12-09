@@ -49,7 +49,7 @@ nodes, locks or vendor environment setup.
 
 The cloud is transformed into the chassis frame; finite usable returns at
 0.03–1.8 m height and 0.30–4 m radius are projected into XY. Floor, body and
-invalid returns are excluded. For the front cloud, each remaining return must
+invalid returns are excluded. For each LiDAR, each remaining return must
 have another return within `front_lidar_neighbor_radius_m` (0.05 m) in 3D in
 the same scan. Set this radius to zero to disable singleton removal. An enabled
 filter that finds no supported points yields unknown clearance and blocks motion.
@@ -68,8 +68,11 @@ The coordinator checks the limited command against the latest cloud.
 
 MPC can hold at a local obstruction. It finishes an occupied goal as
 `closest reachable point` when the remaining distance is within 5 mm of the
-geometric lower bound imposed by a retained obstacle disk. Other collision
-holds keep the goal active for replanning.
+geometric lower bound imposed by a retained obstacle disk and the stationary
+window completes. The Orin coordinator also finishes a blocked goal when fresh
+odometry spans 3 seconds with less than 0.20 m XY displacement and 0.20 rad
+wrapped yaw change between samples throughout the window. It publishes zero
+and returns action success with the remaining XY distance.
 A retained return at or within 0.31 m of the chassis center commands an immediate
 hold. The stationary estimate flags retained returns from the 0.30 m physical
 self-filter radius through the 0.31 m clearance boundary. Predicted motion checks
@@ -158,7 +161,13 @@ not subscribe to LiDAR IMU. FAST-LIO still uses IMU independently.
 | FAST-LIO pose/reference freshness checks | Command-source selection, enable/disable, watchdog |
 | `/cmd_vel` or private shadow Twist publication | Final command validation and SDK yaw mapping |
 
-Collision input defaults to **front only** (`collision_lidar: front` in
+The boot Orin coordinator uses `collision_lidar: both`. Each depth-one
+subscription retains its newest native scan. Each arrival updates the combined
+chassis-frame points used by planning, command checks, RViz and footprint clearance.
+The obstacle display includes the latest usable points while either sensor is
+unavailable. Motion and a clear footprint estimate require both sensors to have
+fresh usable scans. Their timestamps may differ.
+The standalone coordinator defaults to **front only** (`collision_lidar: front` in
 `config/astribot.yaml`): `/sdk/astribot_lidar/front_scan`. Python collision
 stopping is enabled (`python_collision_checks_enabled: true`): front obstacles
 shape the MPC trajectory and gate translation and in-place turns. Rear data

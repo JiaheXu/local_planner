@@ -139,7 +139,8 @@ void motion() {
   Pose pose(2,2,M_PI_2);
   auto xy=world_point(Point(1,0),pose);
   check(relative_goal(xy,pose).isApprox(Point(1,0)),"world path anchor");
-  check(follow(xy,pose,{pose.head<2>(),xy}).isApprox(Point(.05,0),1e-8),"follow transformed path");
+  check(follow(xy,pose,{pose.head<2>(),xy}).isApprox(Point(.20,0),1e-8),"follow transformed path");
+  check(follow(Point(-.20,0),Pose::Zero(),{Point::Zero(),Point(-.15,0)},true).x()==-.10,"near reverse speed");
   check(!collision_free(.05,0,0,{Point(.49,0)}) && collision_free(.05,0,0,{Point(.51,0)}),"sweep");
   check(!collision_free(0,0,.1,{Point(.4,0)}) && !collision_free(0,NAN,0,{}),"rotation envelope");
 }

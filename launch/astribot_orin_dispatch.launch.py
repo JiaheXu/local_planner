@@ -1,4 +1,4 @@
-"""Orin MPC -> basic Twist or leased PC relay -> existing base owner."""
+"""RViz action relay -> sensor-aware planner -> C++ optimizer / PC base owner."""
 from pathlib import Path
 
 from launch import LaunchDescription
@@ -24,22 +24,23 @@ def components(context):
                     ('/planner_cancel', remote + '/cancel'), ('/path', remote + '/path'),
                     ('/free_paths', remote + '/free_paths'), ('/mpc_request', remote + '/mpc_request'),
                     ('/mpc_result', remote + '/mpc_result')])
-    coordinator = Node(executable='/usr/bin/python3',
+    planner = Node(executable='/usr/bin/python3',
         arguments=[PathJoinSubstitution([LaunchConfiguration('planner_source'),
                                         'python', 'orin_basic_coordinator.py' if basic else 'orin_dispatch_coordinator.py'])],
-        name='astribot_orin_coordinator', output='screen',
+        name='astribot_orin_planner', output='screen',
         parameters=[config, {'dispatch': True, 'ignore_lidar': ignore_lidar,
-                             'python_collision_checks_enabled': True, 'collision_lidar': 'front'}],
+                             'python_collision_checks_enabled': True}],
         remappings=[(local + '/' + suffix, remote + '/' + suffix) for suffix in
-                    ('scan', 'obstacles', 'footprint_clearance', 'way_point', 'cancel', 'path', 'path_map', 'status',
+                    ('scan', 'obstacles', 'collision_hit', 'footprint_clearance', 'way_point', 'cancel', 'path', 'path_map', 'status',
                      'mpc_request', 'mpc_result')]
         + [('/cmd_vel', remote + ('/cmd_vel' if basic else '/cmd_vel_unleased')),
            ('/astribot_viz/goal_pose', remote + '/goal_pose'),
            ('/fast_lio/chassis/odometry', remote + '/chassis_odometry'),
            ('/astribot/base/status', remote + '/owner_status'),
            ('/astribot_viz/goal_cancel', remote + '/goal_cancel'),
-           ('/sdk/astribot_lidar/front_scan', '/livox/lidar_front')])
-    nodes = [backend, coordinator]
+           ('/sdk/astribot_lidar/front_scan', '/livox/lidar_front'),
+           ('/sdk/astribot_lidar/back_scan', '/livox/lidar_back')])
+    nodes = [backend, planner]
     handlers = [RegisterEventHandler(OnProcessExit(target_action=node,
         on_exit=[EmitEvent(event=Shutdown(reason='Orin dispatch component exited'))])) for node in nodes]
     return [*handlers, *nodes]

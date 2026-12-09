@@ -4,8 +4,7 @@
     planner_backend: mpc
     # Pose MPC horizon in 0.1 s steps. Read by planner and coordinator at startup.
     mpc_prediction_steps: 40
-    # Front only: rear timing must not affect goal selection or execution.
-    # Explicit rear or auto modes remain available on restart.
+    # Standalone default. The Orin coordinator uses both clouds (override below).
     collision_lidar: front
     # Use front-cloud obstacles in Python planning and command collision gates.
     # C++ always retains its collision checks.
@@ -13,7 +12,7 @@
     # XY disks in metres. A collision occurs when the center distance is <= their summed radii.
     chassis_clearance_m: 0.30
     lidar_obstacle_radius_m: 0.01
-    # Require one other front LiDAR return within this 3D distance in the same scan.
+    # Each LiDAR requires another return within this 3D distance in its own scan.
     # Zero disables singleton removal. This is independent of the obstacle disk radius.
     front_lidar_neighbor_radius_m: 0.05
     # Soft MPC proximity cost beyond the hard collision radius, in metres.
@@ -45,3 +44,12 @@
     pathCropByGoal: true
     goalCloseDis: 3.0
     goalClearRange: 0.55
+
+/astribot_orin_planner:
+  ros__parameters:
+    collision_lidar: both
+
+# Retained for the standalone shadow launch and existing launch integrations.
+/astribot_orin_coordinator:
+  ros__parameters:
+    collision_lidar: both

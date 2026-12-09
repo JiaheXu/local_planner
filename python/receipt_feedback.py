@@ -55,7 +55,7 @@ def validate_navigation(status):
     return tuple(pose)
 
 
-class CollisionCloud(ReferenceCloud):
+class FootprintClearance:
     def footprint_clearance(self, now, *, publishers, clearance=CLOUD_MPC_CLEARANCE_M):
         """Estimate current XY clearance using the entire filtered cloud."""
         reason = self.problem(now, None)
@@ -74,6 +74,28 @@ class CollisionCloud(ReferenceCloud):
                     nearest_m=float(distances[i]), nearest_xy_m=self.points[i].tolist(),
                     points_inside=inside)
 
+class CombinedCollisionCloud(FootprintClearance):
+    """Latest filtered points from each sensor, already in the same chassis frame."""
+    side = 'both'
+
+    def __init__(self, front, rear):
+        self.front, self.rear = front, rear
+        self.points = np.empty((0, 2))
+        self.stamp = 0
+        self.received = -math.inf
+
+    def problem(self, now, odom_stamp):
+        return self.front.problem(now, odom_stamp) or self.rear.problem(now, odom_stamp)
+
+    def refresh(self, now):
+        self.received = min(self.front.received, self.rear.received)
+        usable = [s.points for s in (self.front, self.rear) if not s.problem(now, None)]
+        self.points = np.concatenate(usable) if usable else np.empty((0, 2))
+        # Identify every revision, even if the other sensor's timestamp is newer.
+        self.stamp = max(self.stamp + 1, self.front.stamp, self.rear.stamp)
+
+
+class CollisionCloud(FootprintClearance, ReferenceCloud):
     def receive(self, message, *, now):
         try:
             if self.fault:

@@ -211,6 +211,11 @@ class AstribotCoordinator : public rclcpp::Node {
     const int64_t s=stamp(r.header.stamp);auto it=requests_pending_.find(s);if(it==requests_pending_.end())return;
     const auto snap=it->second;requests_pending_.erase(it);
     if(!session_.active||sequence_.phase!="drive"||r.epoch!=mpc_epoch_||s<=mpc_last_stamp_)return;
+    if(!r.success||r.blocked) RCLCPP_WARN(get_logger(),
+      "MPC reply request_id=%lld success=%s blocked=%s solve_ms=%.3f poses=%zu command=(%.5f,%.5f,%.5f) reason=%s",
+      static_cast<long long>(s),r.success?"true":"false",r.blocked?"true":"false",r.solve_ms,
+      r.path.poses.size(),r.command.linear.x,r.command.linear.y,r.command.angular.z,
+      r.error.empty()?"none":r.error.c_str());
     try{
       const double t=monotonic_();ready(t);check(snap.epoch==r.epoch&&t-snap.received>=0.&&t-snap.received<=MPC_RESULT_TIMEOUT_S,"C++ MPC result expired or goal epoch changed");
       check(r.success,"C++ MPC failed: "+r.error);
@@ -232,7 +237,14 @@ class AstribotCoordinator : public rclcpp::Node {
       auto display=r.path;display.header.frame_id="map";for(size_t i=0;i<mpc_path_.size();++i){
         auto& p=display.poses[i];p.header=display.header;p.pose.position.x=mpc_path_[i].x();p.pose.position.y=mpc_path_[i].y();}
       paths_->publish(display);
-    }catch(const std::exception& e){cancel(e.what());}
+    }catch(const std::exception& e){
+      RCLCPP_WARN(get_logger(),
+        "MPC reply rejected request_id=%lld reason=%s success=%s blocked=%s solve_ms=%.3f poses=%zu frame=%s command=(%.5f,%.5f,%.5f) solver_reason=%s",
+        static_cast<long long>(s),e.what(),r.success?"true":"false",r.blocked?"true":"false",
+        r.solve_ms,r.path.poses.size(),r.header.frame_id.c_str(),r.command.linear.x,
+        r.command.linear.y,r.command.angular.z,r.error.empty()?"none":r.error.c_str());
+      cancel(e.what());
+    }
   }
   Point mpc_drive(const Pose& pose,double t) {
     if(mpc_received_==-INFINITY){check(t-started_<=.5,"C++ MPC result missing");return Point::Zero();}

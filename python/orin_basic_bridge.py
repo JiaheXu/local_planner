@@ -82,7 +82,7 @@ class BasicBridge:
         v, w = message.linear, message.angular
         if (not all(math.isfinite(x) for x in (v.x, v.y, v.z, w.x, w.y, w.z))
                 or (v.z, w.x, w.y) != (0., 0., 0.)
-                or math.hypot(v.x, v.y) > .100001 or abs(w.z) > .200001):
+                or math.hypot(v.x, v.y) > .200001 or abs(w.z) > .200001):
             return
         if any((v.x, v.y, w.z)):
             s = self.owner

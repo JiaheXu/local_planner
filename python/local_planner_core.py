@@ -102,6 +102,10 @@ def library_lookahead(pose, path):
     return relative_goal(target, pose)
 
 
+def library_speed(distance):
+    return 0.10 if distance <= 0.20 else 0.20
+
+
 def follow(goal, pose, path):
     if math.dist(goal, pose[:2]) <= .03:
         return 0., 0., True
@@ -110,11 +114,11 @@ def follow(goal, pose, path):
     local = library_lookahead(pose, path)
     angle = math.atan2(local[1], local[0])
     yaw = max(-.1, min(.1, angle))
-    speed = .05 if abs(angle) <= .35 else 0.
+    speed = library_speed(math.dist(goal, pose[:2])) if abs(angle) <= .35 and np.any(local) else 0.
     return speed, yaw, False
 
 
-def collision_free(vx, wz, points, *, vy=0., clearance=CLOUD_MPC_CLEARANCE_M, horizon=2.):
+def collision_free(vx, wz, points, *, vy=0., clearance=CLOUD_MPC_CLEARANCE_M, horizon=2., hits=None):
     """Check the commanded sweep; default is 2 s at the cloud MPC chassis-center radius."""
     if (not all(math.isfinite(x) for x in (vx, vy, wz, clearance, horizon))
             or clearance <= 0 or horizon <= 0 or not np.isfinite(points).all()):
@@ -128,10 +132,10 @@ def collision_free(vx, wz, points, *, vy=0., clearance=CLOUD_MPC_CLEARANCE_M, ho
     # Bound the arc's deviation from each chord, then check entire segments.
     sagitta = (math.hypot(vx, vy)/abs(wz) * (1-math.cos(abs(wz)*horizon/40.))
                if abs(wz) >= 1e-8 else 0.)
-    return path_collision_free(centers, points, clearance=clearance+sagitta)
+    return path_collision_free(centers, points, clearance=clearance+sagitta, hits=hits)
 
 
-def path_collision_free(path, points, *, clearance=CLOUD_MPC_CLEARANCE_M):
+def path_collision_free(path, points, *, clearance=CLOUD_MPC_CLEARANCE_M, hits=None):
     """Full-cloud circle clearance along every segment, not just sample centers."""
     path, points = np.asarray(path, dtype=float), np.asarray(points, dtype=float)
     if (path.ndim != 2 or path.shape[1] != 2 or not len(path)
@@ -141,7 +145,8 @@ def path_collision_free(path, points, *, clearance=CLOUD_MPC_CLEARANCE_M):
         return False
     # Exact range culling: excluded points cannot intersect the swept circle.
     lo, hi = path.min(axis=0)-clearance, path.max(axis=0)+clearance
-    points = points[np.all((points >= lo) & (points <= hi), axis=1)]
+    candidates = np.all((points >= lo) & (points <= hi), axis=1)
+    points = points[candidates]
     if not len(points):
         return True
     for a, b in zip(path, np.vstack((path[1:], path[-1:]))):
@@ -149,7 +154,12 @@ def path_collision_free(path, points, *, clearance=CLOUD_MPC_CLEARANCE_M):
         length2 = np.dot(delta, delta)
         t = np.clip((points-a) @ delta / length2, 0., 1.) if length2 > 1e-16 else 0.
         nearest = a + (t[:, None]*delta if np.ndim(t) else 0.)
-        if np.any(np.sum((points-nearest)**2, axis=1) <= clearance**2):
+        squared = np.sum((points-nearest)**2, axis=1)
+        if np.any(squared <= clearance**2):
+            if hits is not None:
+                # Closest return on the first intersecting segment, before any display sampling.
+                i = int(np.argmin(squared))
+                hits.append((int(np.flatnonzero(candidates)[i]), math.sqrt(squared[i]), clearance))
             return False
     return True
 
@@ -246,6 +256,7 @@ class PathSession:
         self.last_stamp = 0
         self.received = -math.inf
         self.reason = 'idle'
+        self.blocked_samples = []
 
     def begin(self, goal, source_stamp):
         self.cancel('waiting for a new path')
@@ -253,6 +264,7 @@ class PathSession:
         self.last_stamp = source_stamp
 
     def cancel(self, reason):
+        self.blocked_samples.clear()
         self.goal = None
         self.path = np.empty((0, 2))
         self.received, self.reason = -math.inf, reason
@@ -267,3 +279,23 @@ class PathSession:
 
     def valid(self, now):
         return self.goal is not None and 0 <= now - self.received <= .3
+
+    def stalled_at_obstacle(self, pose, received, max_sample_gap):
+        """Complete only on a blocked observation after three seconds of bounded pose variation."""
+        samples = self.blocked_samples
+        blocked = self.reason.startswith('blocked:')
+        if samples:
+            elapsed = received - samples[-1][0]
+            if elapsed == 0:
+                return False
+            if not 0 < elapsed <= max_sample_gap or any(
+                    math.dist(pose[:2], old[:2]) >= .20 or
+                    abs(math.remainder(pose[2] - old[2], 2 * math.pi)) >= .20
+                    for _, old in samples):
+                samples.clear()
+        if blocked or samples:
+            samples.append((received, tuple(pose)))
+            if received - samples[0][0] >= 3.0:
+                samples.clear()
+                return blocked
+        return False

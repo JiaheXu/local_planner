@@ -10,17 +10,18 @@ import numpy as np
 import rclpy
 from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from geometry_msgs.msg import Point, PointStamped, PoseStamped, Twist
 from nav_msgs.msg import Odometry, Path
 from sensor_msgs.msg import LaserScan, PointCloud2
 from std_msgs.msg import Empty, String
+from visualization_msgs.msg import Marker
 
 from local_planner_core import (CLOUD_MPC_CLEARANCE_M, FRAME, GoalSequence, PathSession, collision_free, follow,
                                 front_mount, rear_cloud_mount, relative_goal, world_path, limit_goal_velocity, library_lookahead,
-                                path_collision_free, projected_obstacle_cloud)
+                                library_speed, path_collision_free, projected_obstacle_cloud)
 from collision_feedback import choose_collision_source
-from receipt_feedback import CollisionCloud, NavigationFeedback, validate_navigation, MAX_AGE_S
+from receipt_feedback import CombinedCollisionCloud, CollisionCloud, NavigationFeedback, validate_navigation, MAX_AGE_S
 from planner_diagnostics import PlannerDiagnostics
 from auto_base_enable import AutoBaseEnable
 from pose_mpc import validate_pose_prediction, limit_goal_yaw_rate
@@ -67,8 +68,8 @@ class LocalPlanner(Node):
         self.collision_checks_enabled = self.declare_parameter(
             'python_collision_checks_enabled', True).value
         self.collision_lidar = self.declare_parameter('collision_lidar', 'front').value
-        if self.collision_lidar not in ('front', 'rear', 'auto'):
-            raise ValueError('collision_lidar must be front, rear or auto')
+        if self.collision_lidar not in ('front', 'rear', 'auto', 'both'):
+            raise ValueError('collision_lidar must be front, rear, auto or both')
         self.backend = self.declare_parameter('planner_backend', 'mpc').value
         self.two_way_drive = self.declare_parameter(
             'twoWayDrive', False, ParameterDescriptor(read_only=True)).value
@@ -94,7 +95,10 @@ class LocalPlanner(Node):
             'front_lidar_neighbor_radius_m', 0., ParameterDescriptor(read_only=True)).value
         self.collision_inputs = {
             'front': CollisionCloud('front', self.mount, self.nav, neighbor_radius_m=front_neighbor_radius),
-            'rear': CollisionCloud('rear', rear_cloud_mount(), self.nav)}
+            'rear': CollisionCloud('rear', rear_cloud_mount(), self.nav, neighbor_radius_m=front_neighbor_radius)}
+        if self.collision_lidar == 'both':
+            self.collision_inputs['both'] = CombinedCollisionCloud(
+                self.collision_inputs['front'], self.collision_inputs['rear'])
         self.selected_lidar = None
         self.session = PathSession()
         self.sequence = GoalSequence()
@@ -119,8 +123,9 @@ class LocalPlanner(Node):
                 self.get_logger().info, started=time.monotonic())
         self.scans = self.create_publisher(LaserScan, PREFIX + '/scan', 1)
         self.obstacles = self.create_publisher(PointCloud2, PREFIX + '/obstacles', 1)
+        self.collision_hit_pub = self.create_publisher(Marker, PREFIX + '/collision_hit', 1)
         self.clearance_pub = self.create_publisher(String, PREFIX + '/footprint_clearance', 1)
-        self.front_cloud_topic = None
+        self.cloud_topics = {}
         self.goals = self.create_publisher(PointStamped, PREFIX + '/way_point', 1)
         self.cancels = self.create_publisher(Empty, PREFIX + '/cancel', 1)
         self.paths = self.create_publisher(Path, PREFIX + '/path_map', 1)
@@ -132,12 +137,12 @@ class LocalPlanner(Node):
             self.create_subscription(MpcResult, PREFIX + '/mpc_result', self.mpc_result, 1)
         self.create_subscription(Odometry, ODOM, self.odometry, qos_profile_sensor_data)
         for side, (topic,) in LIDAR_TOPICS.items():
-            if self.ignore_lidar or (self.collision_lidar != 'auto' and side != self.collision_lidar):
+            if self.ignore_lidar or (self.collision_lidar not in ('auto', 'both') and side != self.collision_lidar):
                 continue
             subscription = self.create_subscription(PointCloud2, topic,
-                lambda msg, side=side: self.cloud(msg, side), qos_profile_sensor_data)
-            if side == 'front':
-                self.front_cloud_topic = subscription.topic_name
+                lambda msg, side=side: self.cloud(msg, side),
+                QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+            self.cloud_topics[side] = subscription.topic_name
         self.create_subscription(PoseStamped, '/astribot_viz/goal_pose', self.goal, 1)
         self.create_subscription(Empty, '/astribot_viz/goal_cancel', self.goal_cancel, 1)
         if self.backend == 'library':
@@ -245,7 +250,8 @@ class LocalPlanner(Node):
         if not getattr(self, 'ignore_lidar', False):
             if self.selected_lidar is None:
                 raise ValueError('collision LiDAR has not been selected')
-            topics = list(dict.fromkeys([*LIDAR_TOPICS[self.selected_lidar], *topics]))
+            cloud_topics = (FRONT, REAR) if self.selected_lidar == 'both' else LIDAR_TOPICS[self.selected_lidar]
+            topics = list(dict.fromkeys([*cloud_topics, *topics]))
         if self.backend == 'library':
             topics.append(PREFIX + '/path')
         else:
@@ -272,14 +278,14 @@ class LocalPlanner(Node):
         if not getattr(self, 'ignore_lidar', False):
             if self.selected_lidar is None:
                 raise ValueError('collision LiDAR has not been selected')
-            sample = self.collision_inputs[self.selected_lidar]
-            problem = sample.problem(now, self.nav.stamp)
-            if problem:
-                if (self.backend == 'mpc' and not getattr(self, 'supervised_reverse_test', False)
-                        and not sample.error and not sample.fault
-                        and now - sample.received > MAX_AGE_S):
-                    raise MpcWaiting('fresh ' + self.selected_lidar + ' cloud')
-                raise ValueError(problem)
+            for side in (('front', 'rear') if self.selected_lidar == 'both' else (self.selected_lidar,)):
+                sample = self.collision_inputs[side]
+                problem = sample.problem(now, self.nav.stamp)
+                if problem:
+                    if (self.backend == 'mpc' and not getattr(self, 'supervised_reverse_test', False)
+                            and not sample.error and not sample.fault and now - sample.received > MAX_AGE_S):
+                        raise MpcWaiting('fresh ' + side + ' cloud')
+                    raise ValueError(problem)
         identities = self.sources()
         if self.source_ids is not None and self.source_ids != identities:
             raise ValueError('publisher identity changed during goal')
@@ -390,10 +396,38 @@ class LocalPlanner(Node):
         self.cloud_stamp, self.cloud_received = sample.stamp, sample.received
 
     def publish_footprint_clearance(self):
-        count = self.count_publishers(self.front_cloud_topic) if self.front_cloud_topic else 0
-        report = self.collision_inputs['front'].footprint_clearance(
+        source = self.selected_lidar or self.collision_lidar
+        if source == 'auto':
+            source = 'front'
+        sides = ('front', 'rear') if source == 'both' else (source,)
+        counts = {s:self.count_publishers(self.cloud_topics[s]) if s in self.cloud_topics else 0 for s in sides}
+        count = next((n for n in counts.values() if n != 1), 1)
+        report = self.collision_inputs[source].footprint_clearance(
             time.monotonic(), publishers=count, clearance=self.chassis_clearance_m)
+        if source == 'both':
+            report['sensor_stamps_ns'] = {s:str(self.collision_inputs[s].stamp) for s in sides}
+            report['publisher_counts'] = counts
         self.clearance_pub.publish(String(data=json.dumps(report, allow_nan=False)))
+        if self.session.goal is None:
+            xy = report['nearest_xy_m'] if report['state'] == 'inside_clearance' else None
+            pose = self.nav.pose if time.monotonic() - self.nav.received <= MAX_AGE_S and not self.nav.error else None
+            self.publish_collision_hit(xy, pose)
+
+    def publish_collision_hit(self, xy, pose):
+        marker = Marker()
+        marker.header.frame_id = 'map'
+        marker.header.stamp = self.get_clock().now().to_msg()
+        marker.ns = 'local_planner_collision'
+        marker.type = Marker.CUBE
+        if xy is None or pose is None:
+            marker.action = Marker.DELETE
+        else:
+            marker.pose.position.x, marker.pose.position.y = map(float, world_path(xy, pose))
+            marker.pose.orientation.w = 1.
+            marker.scale.x = marker.scale.y = marker.scale.z = .05
+            marker.color.r, marker.color.g, marker.color.b, marker.color.a = 1., .08, .58, 1.
+            marker.lifetime.nanosec = 750_000_000
+        self.collision_hit_pub.publish(marker)
 
     def cloud(self, msg, side='front'):
         if getattr(self, 'ignore_lidar', False):
@@ -401,14 +435,18 @@ class LocalPlanner(Node):
         now = time.monotonic()
         sample = self.collision_inputs[side]
         sample.receive(msg, now=now)
-        if side == 'front':
+        if 'both' in self.collision_inputs:
+            side = 'both'
+            sample = self.collision_inputs[side]
+            sample.refresh(now)
+        if side in ('front', 'both') or self.selected_lidar == side:
             self.publish_footprint_clearance()
         # Display every retained XY return, including before the first goal.
         # A debug cloud never changes goal admission or obstacle freshness.
-        if (hasattr(self, 'obstacles') and not sample.problem(now, self.nav.stamp)
+        if (hasattr(self, 'obstacles') and (side == 'both' or not sample.problem(now, self.nav.stamp))
                 and self.nav.pose is not None and now-self.obstacles_display_at >= .5):
             if self.selected_lidar == side or (self.selected_lidar is None and
-                    side == ('rear' if self.collision_lidar == 'rear' else 'front')):
+                    side == ('front' if self.collision_lidar == 'auto' else self.collision_lidar)):
                 # Visualization only: cap to 5k points at 2 Hz. Control and path
                 # checks retain the entire cloud. Map coordinates avoid retiming
                 # the source stamp to satisfy desktop display TF clocks.
@@ -418,8 +456,7 @@ class LocalPlanner(Node):
                 display.header.frame_id = 'map'
                 self.obstacles.publish(display)
                 self.obstacles_display_at = now
-        # Other sensors cannot overwrite collision data, invalidate predictions,
-        # or resurrect a cancelled goal. Source selection is pinned per goal.
+        # Continue only for the source selected at goal admission.
         if self.selected_lidar != side:
             return
         try:
@@ -438,6 +475,8 @@ class LocalPlanner(Node):
                 self.snapshots.popitem(last=False)
             goal = PointStamped()
             goal.header = deepcopy(msg.header)
+            if side == 'both':
+                goal.header.stamp.sec, goal.header.stamp.nanosec = divmod(stamp, 1_000_000_000)
             goal.header.frame_id = FRAME
             local = relative_goal(self.session.goal, pose)
             goal.point.x, goal.point.y = map(float, local)
@@ -489,8 +528,12 @@ class LocalPlanner(Node):
             self.paths.publish(display)
 
     def mpc_result(self, result):
+        now = time.monotonic()
         stamp = stamp_ns(result.header.stamp)
         snapshot = self.mpc_requests.pop(stamp, None)
+        elapsed = f'{1000. * (now - snapshot[1]):.2f}' if snapshot is not None else 'unknown'
+        print(f'MPC timing request_id={stamp} round_trip_ms={elapsed} reported_solve_ms={result.solve_ms:.2f} '
+              f'success={result.success} error={result.error!r}', flush=True)
         if (snapshot is None or self.session.goal is None or self.sequence.phase != 'drive'
                 or result.epoch != self.mpc_epoch or stamp <= self.mpc_last_stamp):
             return
@@ -498,8 +541,7 @@ class LocalPlanner(Node):
         pose_control = len(previous_velocity) == 3
         steps = self.mpc_prediction_steps if pose_control else 20
         try:
-            now = time.monotonic()
-            current_pose = self.ready(now)
+            self.ready(now)
             if epoch != result.epoch or not 0 <= now - received <= MPC_RESULT_TIMEOUT_S:
                 # A late reply is not a new command and must not cancel a goal
                 # or invalidate a newer accepted solution.
@@ -529,10 +571,6 @@ class LocalPlanner(Node):
                 q = result.path.poses[0].pose.orientation
                 if (q.x, q.y, q.z, q.w) != (0., 0., 0., 1.):
                     raise ValueError('invalid blocked pose MPC orientation')
-                if pose_control and result.error == 'closest reachable point':
-                    remaining = math.dist(current_pose[:2], self.session.goal)
-                    self.cancel(reason=f'closest reachable point; {remaining:.3f} m remaining')
-                    return
                 path_yaw = [0.]
             elif pose_control:
                 path_yaw = validate_pose_prediction(result.path, result.command, previous_velocity, steps)
@@ -578,7 +616,8 @@ class LocalPlanner(Node):
             # an unsafe cached prediction immediately, including the current footprint.
             local = np.vstack([np.zeros((1, 2)),
                                [relative_goal(xy, pose) for xy in self.mpc_path]])
-            if not path_collision_free(local, self.points, clearance=self.chassis_clearance_m):
+            if not path_collision_free(local, self.points, clearance=self.chassis_clearance_m,
+                                       hits=getattr(self, 'collision_hits', None)):
                 self.reset_mpc(reason='new cloud invalidated MPC prediction')
                 self.session.reason = 'blocked: new cloud invalidated MPC prediction'
                 return (0., 0.)
@@ -613,6 +652,10 @@ class LocalPlanner(Node):
 
     def tick(self):
         now = time.monotonic()
+        self.collision_hits = []
+        checking_goal = self.session.goal is not None
+        hit_xy = None
+        hit_detail = None
         vx, vy, wz = 0., 0., 0.
         if self.session.goal is not None:
             try:
@@ -669,7 +712,8 @@ class LocalPlanner(Node):
                                                          self.sequence.POSITION_TOLERANCE)
                         # Limiting can change the prediction's direction during a
                         # reversal. Check the actual command through owner expiry.
-                        if not collision_free(vx, wz, self.points, vy=vy, clearance=self.chassis_clearance_m, horizon=.2):
+                        if not collision_free(vx, wz, self.points, vy=vy, clearance=self.chassis_clearance_m,
+                                              horizon=.2, hits=self.collision_hits):
                             vx, vy, wz = 0., 0., 0.
                             # While waiting, preserve the current epoch/request and
                             # its deadline. Repeated checks must not starve replies.
@@ -687,21 +731,47 @@ class LocalPlanner(Node):
                             wz = 0.
                         else:
                             local = library_lookahead(pose, self.session.path)
-                            speed = min(1., .05 / max(math.hypot(*local), 1e-12))
-                            vx, vy = self.bounded_mpc_command(*(local * speed), now)
-                            vx, vy = limit_goal_velocity((vx, vy), pose, self.session.goal)
+                            speed = library_speed(math.dist(pose[:2], self.session.goal))
+                            length = math.hypot(*local)
+                            if length > 1e-12:
+                                # Leave roundoff room for the owner's strict Euclidean speed gate.
+                                cap = math.nextafter(speed, 0.)
+                                vx, vy = self.bounded_mpc_command(*(local / length * cap), now)
+                                # Enforce the near-goal cap even on the first tick inside it.
+                                norm = math.hypot(vx, vy)
+                                if norm > cap:
+                                    vx, vy = vx / norm * cap, vy / norm * cap
                     else:
                         vx, wz, _ = follow(self.session.goal, pose, self.session.path)
                 else:
                     self.session.reason = phase
                 # The same collision gate covers both in-place rotations and path following.
                 if self.session.goal is not None and not collision_free(
-                        vx, wz, self.points, vy=vy, clearance=self.chassis_clearance_m):
+                        vx, wz, self.points, vy=vy, clearance=self.chassis_clearance_m, hits=self.collision_hits):
                     vx, vy, wz = 0., 0., 0.
                     if self.mpc_received != -math.inf:
                         self.reset_mpc(reason=f'{self.selected_lidar} collision envelope')
                     self.session.reason = f'blocked: {self.selected_lidar} collision envelope'
+                if self.collision_hits:
+                    index, distance, limit = self.collision_hits[-1]
+                    xy = self.points[index]
+                    source = self.selected_lidar
+                    if source == 'both':
+                        source = 'front' if index < len(self.collision_inputs['front'].points) else 'rear'
+                    region = ('current footprint' if math.hypot(*xy) <= self.chassis_clearance_m
+                              else 'predicted sweep')
+                    hit_detail = (f'{source} LiDAR, {region}, chassis xy=({xy[0]:+.3f}, {xy[1]:+.3f}) m, '
+                                  f'distance to checked path {distance:.3f} m <= {limit:.3f} m')
+                    hit_xy = xy
+                if self.session.goal is not None and self.session.stalled_at_obstacle(
+                        pose, self.nav.received, MAX_AGE_S):
+                    remaining = math.dist(pose[:2], self.session.goal)
+                    cause = hit_detail or self.session.reason
+                    self.cancel(reason=f'closest reachable point; {remaining:.3f} m remaining; '
+                                       f'goal unreachable after 3 s of blocked motion; {cause}')
+                    vx, vy, wz = 0., 0., 0.
             except MpcWaiting as exc:
+                self.session.blocked_samples.clear()
                 self.wait_mpc(str(exc))
                 vx, vy, wz = 0., 0., 0.
             except ValueError as exc:
@@ -725,6 +795,8 @@ class LocalPlanner(Node):
         msg = Twist()
         msg.linear.x, msg.linear.y, msg.angular.z = vx, vy, wz
         self.commands.publish(msg)
+        if checking_goal and hasattr(self, 'collision_hit_pub'):
+            self.publish_collision_hit(hit_xy, pose if hit_xy is not None else None)
         self.last_translation = (vx, vy)
         self.last_yaw_rate = wz
         self.last_command_time = time.monotonic()
@@ -743,6 +815,7 @@ class LocalPlanner(Node):
             output_topic=self.output_topic, planner_backend=self.backend,
             collision_checks_enabled=self.collision_checks_enabled,
             obstacle_points=len(self.points),
+            collision_hit=hit_detail,
             obstacle_method=('cloud_constrained_pose_mpc' if self.backend == 'mpc'
                              and self.collision_checks_enabled else 'disabled_or_legacy'),
             path_selector_enabled=(self.backend == 'library' or self.collision_checks_enabled),
@@ -751,7 +824,8 @@ class LocalPlanner(Node):
             sensor_freshness_policy='independent_receipt_age_2s',
             mpc_solve_ms=self.mpc_solve_ms,
             collision_lidar=self.selected_lidar,
-            collision_topic=LIDAR_TOPICS[self.selected_lidar][0] if self.selected_lidar else None,
+            collision_topic=(list(self.cloud_topics.values()) if self.selected_lidar == 'both' else
+                             LIDAR_TOPICS[self.selected_lidar][0] if self.selected_lidar else None),
             collision_input_errors={} if getattr(self, 'ignore_lidar', False) else {
                 side:sample.problem(now,self.nav.stamp) for side,sample in self.collision_inputs.items()},
             command=[vx, vy, wz], owner_stop_confirmed=self.owner_status.get('stop_confirmed'))
@@ -765,7 +839,7 @@ class LocalPlanner(Node):
         if hasattr(self, 'diagnostics'):
             # Observability only: sensor receipt and owner feedback are independent
             # of the commanded velocity; never label a sent command as movement.
-            side = self.selected_lidar or ('rear' if self.collision_lidar == 'rear' else 'front')
+            side = self.selected_lidar or ('front' if self.collision_lidar == 'auto' else self.collision_lidar)
             sample = self.collision_inputs[side]
             goal = self.session.goal
             # Action acceptance can precede session.begin() while inputs become ready.

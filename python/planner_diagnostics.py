@@ -37,6 +37,8 @@ class PlannerDiagnostics:
             description = 'idle; waiting for next goal'
         if status.get('active'):
             description += f'; {phase}' if reason == phase else f'; {phase}; {reason}'
+            if status.get('collision_hit'):
+                description += f"; holding zero velocity; {status['collision_hit']}"
             if status.get('goal_distance_m') is not None:
                 description += (f"; distance={number(status['goal_distance_m'], ' m', 3)}"
                                 f"; yaw_error={number(status.get('goal_yaw_error_rad'), ' rad', 3)}")

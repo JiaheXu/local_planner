@@ -5,10 +5,10 @@
 Build `bash scripts/build_navigation_interfaces.sh` on PC and Orin once, then use
 the usual desktop Start Astribot and manual Orin command:
 `bash ~/ros2_ws/src/local_planner/scripts/run_orin_dispatch.sh --avoid-obstacles --basic-control`.
-The pose MPC tracks the goal directly using the native front cloud. It adds the 0.30 m
+The pose MPC tracks the goal using the latest native front and back clouds. It adds the 0.30 m
 chassis radius and the 0.01 m radius of each supported LiDAR obstacle for a 0.31 m
-center-to-center clearance. At the closest approach certified by an obstacle disk covering the target, the planner
-stops and returns action success with the remaining XY distance. Use the
+center-to-center clearance. If collision checks still block progress after the
+three-second XY and yaw stall check, the planner stops and returns action success with the remaining XY distance. Use the
 explicit `--ignore-lidar` alternative only for an obstacle-free diagnostic.
 See the README's point-cloud obstacle section for filtering, clearance,
 blocked-goal behavior and visualization. Neither launch choice starts an SDK
@@ -153,7 +153,12 @@ The coordinator requires one publisher per required input/output and pins their
 identities per goal. Dispatch requires the auto owner armed in MODEL, hardware
 feedback at most 50 ms old, no pending stop, and unchanged generation.
 
-The default `collision_lidar: front` in `config/astribot.yaml` subscribes only to
+The Orin coordinator override in `config/astribot.yaml` selects `both`.
+For each sensor it uses a best-effort depth-one subscription, applies the same
+3D neighbor filter within the newest scan, and combines the retained XY points.
+XPolicy's observation frame contract specifies that both driver payloads already
+use front-LiDAR axes. Each cloud gets the chassis-from-front transform once.
+The standalone default `collision_lidar: front` subscribes only to
 front cloud and uses it with FAST-LIO odometry for every goal. Rear cloud errors
 do not gate motion. Front failure stops motion; healthy rear data does not bypass
 it. Rebuild/restart after changing this configuration. Explicit `rear` subscribes
@@ -201,7 +206,7 @@ the coordinator switches to final yaw alignment. The bounded reverse-test
 mode retains its original heading and distance behavior.
 
 The Python library follower tracks its map-frame lookahead with body-frame
-forward and lateral velocity (up to 0.05 m/s) while turning toward the RViz
+forward and lateral velocity (0.20 m/s cruise, 0.10 m/s within 0.20 m) while turning toward the RViz
 goal yaw (up to 0.1 rad/s). Inside the 3 cm position tolerance it finishes
 any remaining yaw in place. The Python MPC coordinator uses the same final
 rotation stage. The Orin dispatch launch reads the backend from the source
@@ -237,8 +242,7 @@ a tangent constraint. The full rollout is checked against retained cloud points.
 Explicit reverse tests retain the XY solver with ADMM and proportional yaw.
 The native C++ coordinator retains staged yaw.
 Its speed bound is `|vx| + |vy| <= 0.1 m/s`; diagonal speed is therefore lower.
-Component acceleration is at most 0.14 m/s². The library follower remains at
-0.05 m/s. The owner independently applies its final velocity/acceleration limits.
+Component acceleration is at most 0.14 m/s². The owner independently applies its final velocity/acceleration limits.
 
 Joint pose mode uses a 0.15 rad/s angular ceiling and a 0.2 rad/s²
 optimizer angular acceleration bound. Both optimizer and dispatch reduce XY speed
@@ -418,3 +422,16 @@ isolated domain-227 ROS runs passed rear-only MPC, rear-only library and front
 MPC regression scenarios. The installed launcher dependency check passed.
 No robot motion, live-session restart or physical collision qualification was
 performed by these checks. Restart Start Astribot to load the installed update.
+
+## Orin real-mode node responsibilities
+
+The desktop relay sends RViz goals and cancellations to the single public
+`/cocomatrix/local_planner/navigate` action on `/astribot_orin_coordinator`.
+The coordinator and `/astribot_orin_planner` are distinct ROS nodes sharing
+a single-threaded executor. The coordinator calls the planner directly and
+returns feedback and the terminal result on the same desktop action.
+
+The planner owns odometry, LiDAR filtering, collision checks and velocity
+publication. Its C++ MPC worker exchanges MpcRequest and MpcResult with it.
+The desktop relay receives `/cocomatrix/local_planner/cmd_vel` and forwards
+admitted commands to desktop `/cmd_vel` for the existing SDK base owner.

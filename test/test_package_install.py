@@ -12,10 +12,12 @@ def test_installed_coordinator_dependencies_without_xpolicy(tmp_path):
     environment = os.environ.copy()
     environment.pop('PYTHONPATH', None)
     # Only this package and ROS, no application checkout or Python environment.
+    ros_prefix = Path(get_package_prefix('rclpy'))
     environment['PYTHONPATH'] = os.pathsep.join([
         str(prefix / 'local/lib/python3.10/dist-packages'),
-        '/opt/ros/humble/local/lib/python3.10/dist-packages',
-        '/opt/ros/humble/lib/python3.10/site-packages'])
+        str(ros_prefix / 'local/lib/python3.10/dist-packages'),
+        str(ros_prefix / 'lib/python3.10/dist-packages'),
+        str(ros_prefix / 'lib/python3.10/site-packages')])
     environment.update(PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1')
     code = ('import sys,runpy; sys.path.insert(0,sys.argv[1]); '
             'from local_planner.msg import MpcRequest,MpcResult; '

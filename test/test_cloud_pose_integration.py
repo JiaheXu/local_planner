@@ -7,6 +7,46 @@ import pytest
 from test_astribot_local_mpc import boundary
 
 
+def test_swept_hit_reports_original_point_and_segment_distance():
+    from local_planner_core import collision_free
+    cloud = np.array([[3., 3.], [.43, .02], [.42, 0.]])
+    hits = []
+    assert not collision_free(.1, 0., cloud, clearance=.3, hits=hits)
+    index, distance, limit = hits[0]
+    assert index == 2 and distance <= limit == .3
+    assert np.linalg.norm(cloud[index]) > limit  # Outside the stationary footprint.
+    assert collision_free(0., 0., cloud, clearance=.3)
+
+
+def test_collision_stop_marks_same_rear_return_as_log(boundary):
+    from builtin_interfaces.msg import Time
+    from local_planner_node import LocalPlanner
+    from visualization_msgs.msg import Marker
+    state, _, commands = boundary
+    state.selected_lidar = 'both'
+    state.points = np.array([[.8, 0.], [-.29, 0.]])
+    state.collision_inputs['front'] = NS(points=state.points[:1], problem=lambda *_: None)
+    state.cloud_topics = {}
+    markers, reports = [], []
+    state.collision_hit_pub = NS(publish=markers.append)
+    state.publish_collision_hit = LocalPlanner.publish_collision_hit.__get__(state)
+    state.status = NS(publish=lambda msg: reports.append(json.loads(msg.data)))
+    state.get_clock = lambda: NS(now=lambda: NS(to_msg=lambda: Time(sec=10)))
+    state.ready = lambda now: (1., 2., math.pi / 2)
+    LocalPlanner.tick(state)
+    assert commands[-1] == type(commands[-1])()
+    assert 'rear LiDAR, current footprint, chassis xy=(-0.290, +0.000) m' in reports[-1]['collision_hit']
+    marker = markers[-1]
+    assert marker.action == Marker.ADD and marker.type == Marker.CUBE and marker.header.frame_id == 'map'
+    assert (marker.pose.position.x, marker.pose.position.y) == pytest.approx((1., 1.71))
+    assert (marker.scale.x, marker.scale.y, marker.scale.z) == (.05,) * 3
+    assert marker.color.r == marker.color.a == 1. and marker.color.g < marker.color.b < 1.
+    assert marker.lifetime.nanosec == 750_000_000
+    state.points = state.points[:1]
+    LocalPlanner.tick(state)
+    assert markers[-1].action == Marker.DELETE and reports[-1]['collision_hit'] is None
+
+
 @pytest.mark.parametrize('case', ['drive', 'collision', 'no_path', 'stale', 'terminal'])
 def test_library_tracks_world_path_and_goal_yaw(boundary, case):
     from local_planner_node import LocalPlanner
@@ -31,6 +71,22 @@ def test_library_tracks_world_path_and_goal_yaw(boundary, case):
         assert cmd.linear.y == 0. and cmd.angular.z > 0.
     else:
         assert cmd.linear.y == cmd.angular.z == 0.
+
+
+@pytest.mark.parametrize('distance,speed', [(1.,.20), (.20,.10), (.031,.10), (.029,0.)])
+def test_library_speed_uses_goal_distance_and_preserves_yaw(boundary,distance,speed):
+    from local_planner_node import LocalPlanner
+    state, _, commands = boundary
+    state.backend = 'library'
+    state.session.begin((distance,0.),1)
+    state.sequence.begin((distance,0.),1.,concurrent_yaw=True)
+    state.session.accept(2,np.array([[0.,0.],[.01,-.01]]),10.)
+    state.last_translation = (.20/math.sqrt(2),-.20/math.sqrt(2))
+    LocalPlanner.tick(state)
+    cmd=commands[-1]
+    magnitude=math.hypot(cmd.linear.x,cmd.linear.y)
+    assert magnitude == pytest.approx(speed) and magnitude <= speed
+    assert cmd.angular.z == pytest.approx(.10)
 
 
 def test_all_filtered_returns_survive_projection_even_at_same_bearing():
@@ -126,7 +182,8 @@ def test_obstacle_pose_waiting_does_not_use_proportional_yaw(boundary,previous_y
     assert commands[-1].angular.z==0.
 
 
-def test_closest_reachable_result_finishes_and_late_replies_cannot_resume(boundary):
+def test_closest_reachable_result_finishes_and_late_replies_cannot_resume(boundary, monkeypatch):
+    import local_planner_node as module
     state, result, commands = boundary
     state.sequence.begin((1., 0.), 1., concurrent_yaw=True)
     state.ready = lambda now: (.65, 0., 0.)
@@ -136,11 +193,38 @@ def test_closest_reachable_result_finishes_and_late_replies_cannot_resume(bounda
     result.command.linear.x = 0.
     result.path.poses = result.path.poses[:1]
     state.mpc_result(result)
+    assert state.session.goal is not None
+    for stamp in (10.05, 11.05, 12.05, 13.05):
+        monkeypatch.setattr(module.time, 'monotonic', lambda: stamp)
+        state.nav.received = state.mpc_received = stamp
+        module.LocalPlanner.tick(state)
     assert state.session.goal is None
-    assert state.session.reason == 'closest reachable point; 0.350 m remaining'
+    assert state.session.reason.startswith('closest reachable point; 0.350 m remaining')
     assert commands[-1] == type(commands[-1])()
+    count = len(commands)
     state.mpc_result(result)
-    assert len(commands) == 1
+    assert len(commands) == count
+
+
+@pytest.mark.parametrize('excursion', [(0.21, 0., 0.), (0., 0., .21)])
+def test_unreachable_requires_three_seconds_without_xy_or_yaw_progress(excursion):
+    from local_planner_core import PathSession
+    session = PathSession()
+    session.begin((1., 0.), 1)
+    session.reason = 'blocked: front collision envelope'
+    for t, pose in [(0., (0.,0.,0.)), (1., (0.,0.,0.)), (2., excursion),
+                    (3., excursion), (4., excursion)]:
+        assert not session.stalled_at_obstacle(pose, t, 2.)
+    assert session.stalled_at_obstacle(excursion, 5., 2.)
+
+
+def test_blocked_yaw_wrap_and_repeated_odometry():
+    from local_planner_core import PathSession
+    session = PathSession()
+    session.reason = 'blocked: no local path'
+    for t, yaw in [(0.,3.13),(1.,-3.13),(1.,-3.13),(2.,3.13)]:
+        assert not session.stalled_at_obstacle((0., 0., yaw), t, 2.)
+    assert session.stalled_at_obstacle((0.,0.,-3.13), 3., 2.)
 
 
 def test_collision_check_catches_obstacle_between_prediction_samples():

@@ -31,6 +31,32 @@ def test_all_singletons_replace_prior_cloud_and_report_unknown():
     assert sample.problem(3., None) is None
 
 
+def test_fusion_replaces_each_scan_independently_and_filters_before_merging():
+    from receipt_feedback import CombinedCollisionCloud
+    front, rear = [CollisionCloud(side,np.eye(4),None,neighbor_radius_m=.05) for side in ('front','rear')]
+    combined = CombinedCollisionCloud(front,rear)
+    front.receive(cloud(stamp=4_000_000_000,xyz=[[.8,0,.2],[.81,0,.2],[.31,0,.2]]),now=1.)
+    combined.refresh(1.)
+    assert combined.problem(1.,None)
+    assert combined.points[:,0].tolist()==pytest.approx([.8,.81])
+    rear.receive(cloud(stamp=1_000_000_000,xyz=[[-.31,0,.2],[-.32,0,.2],[.312,0,.2]]),now=1.1)
+    combined.refresh(1.1)
+    assert combined.footprint_clearance(1.1,publishers=1,clearance=.35)['points_inside']==2
+    stamp = combined.stamp
+    rear.receive(cloud(stamp=2_000_000_000,xyz=[[-.6,0,.2],[-.62,0,.2]]),now=1.2)
+    combined.refresh(1.2)
+    assert combined.stamp>stamp and combined.points[:,0].tolist()==pytest.approx([.8,.81,-.6,-.62])
+    from collision_feedback import choose_collision_source
+    streams={'front':front,'rear':rear}
+    checked=[]
+    assert choose_collision_source(streams,1.2,None,mode='both',check_publishers=checked.append)=='both'
+    assert checked==['front','rear']
+    with pytest.raises(ValueError,match='front'):
+        choose_collision_source(streams,3.1,None,mode='both')
+    assert combined.footprint_clearance(1.2,publishers=1,clearance=.35)['state']=='clear'
+    assert combined.footprint_clearance(3.1,publishers=1)['state']=='unknown'
+
+
 def test_footprint_uses_latest_filtered_front_points():
     sample = CollisionCloud('front', np.eye(4), None)
     sample.receive(cloud(xyz=[[.1, 0, .2], [.32, 0, .2], [1., .1, .2]]), now=4.)

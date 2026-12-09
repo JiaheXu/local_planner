@@ -26,13 +26,13 @@ class _Goal:
 
 
 class GoalActionServer:
-    def __init__(self, node):
+    def __init__(self, node, *, action_node=None):
         self.node = node
         self.active = None
         self.goals = {}
         self.closed = False
         self.server = ActionServer(
-            node, NavigateLocalGoal, ACTION_NAME,
+            action_node if action_node is not None else node, NavigateLocalGoal, ACTION_NAME,
             execute_callback=self.execute_callback,
             goal_callback=self.goal_callback,
             handle_accepted_callback=self.handle_accepted_callback,

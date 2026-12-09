@@ -22,7 +22,7 @@ def generate_launch_description():
         name='astribot_orin_coordinator', output='screen',
         parameters=[config, {'dispatch': False, 'ignore_lidar': True, 'planner_backend': 'mpc'}],
         remappings=[(local + '/' + suffix, remote + '/' + suffix) for suffix in
-                    ('scan', 'footprint_clearance', 'way_point', 'cancel', 'path', 'path_map', 'status',
+                    ('scan', 'collision_hit', 'footprint_clearance', 'way_point', 'cancel', 'path', 'path_map', 'status',
                      'mpc_request', 'mpc_result', 'cmd_vel_shadow')]
         + [('/fast_lio/chassis/odometry', remote + '/chassis_odometry'),
            ('/astribot_viz/goal_pose', remote + '/goal_pose'),

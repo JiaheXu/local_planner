@@ -43,13 +43,13 @@ def test_relative_goal_and_path_following_at_nonzero_map_pose():
     path = world_path(np.array([[0., 0.], [.2, 0.], [.5, 0.]]), pose)
     np.testing.assert_allclose(path[-1], [3., -1.5])
     vx, wz, arrived = follow((3., -1.), pose, path)
-    assert vx == .05 and abs(wz) < 1e-10 and not arrived
+    assert vx == .20 and abs(wz) < 1e-10 and not arrived
 
 
 def test_arrival_uses_actual_goal_not_short_local_path_endpoint():
     from local_planner_core import follow
     path = np.array([[0., 0.], [.1, 0.]])
-    assert follow((.2, 0.), (0., 0., 0.), path)[0] == .05
+    assert follow((.2, 0.), (0., 0., 0.), path)[0] == .10
     assert follow((.2, 0.), (.169, 0., 0.), path)[2] is False
     assert follow((.2, 0.), (.171, 0., 0.), path) == (0., 0., True)
 

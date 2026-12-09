@@ -59,15 +59,18 @@ class CollisionCloud:
 
 def choose_collision_source(streams, now, odom_stamp, *, check_publishers=None, mode='front'):
     """Choose only at a goal boundary; publisher ambiguity always fails closed."""
-    if mode not in ('front', 'rear', 'auto'):
-        raise ValueError('collision_lidar must be front, rear or auto')
+    if mode not in ('front', 'rear', 'auto', 'both'):
+        raise ValueError('collision_lidar must be front, rear, auto or both')
     errors = []
-    for side in (('front', 'rear') if mode == 'auto' else (mode,)):
+    for side in (('front', 'rear') if mode in ('auto', 'both') else (mode,)):
         problem = streams[side].problem(now, odom_stamp)
         if problem:
             errors.append(problem)
             continue
         if check_publishers is not None:
             check_publishers(side)
-        return side
+        if mode != 'both':
+            return side
+    if mode == 'both' and not errors:
+        return 'both'
     raise ValueError('No usable collision LiDAR: ' + '; '.join(errors))
