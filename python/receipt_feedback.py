@@ -1,9 +1,10 @@
 """PC testing: each validated sensor stream expires 2 s after local receipt.
 
 Header clocks are never compared to each other or to the PC clock. Source stamps
-remain unchanged and must advance for sensor replay checks.
+are retained for diagnostics. Dual Livox fusion checks per-point acquisition time.
 """
 import math
+import struct
 import numpy as np
 from navigation_feedback import NavigationFeedback as ReferenceNavigation
 from navigation_feedback import validate_navigation as validate_reference
@@ -87,29 +88,61 @@ class CombinedCollisionCloud(FootprintClearance):
     def problem(self, now, odom_stamp):
         return self.front.problem(now, odom_stamp) or self.rear.problem(now, odom_stamp)
 
-    def refresh(self, now):
+    def refresh(self, now, fusion_stamp_ns):
         self.received = min(self.front.received, self.rear.received)
         usable = [s.points for s in (self.front, self.rear) if not s.problem(now, None)]
         self.points = np.concatenate(usable) if usable else np.empty((0, 2))
-        # Identify every revision, even if the other sensor's timestamp is newer.
-        self.stamp = max(self.stamp + 1, self.front.stamp, self.rear.stamp)
+        self.stamp = max(self.stamp + 1, fusion_stamp_ns)
+
+
+def acquisition_time(message, header_stamp):
+    """Return (first-point capture ns, True) for Livox and (header ns, False) for XYZ."""
+    fields = [f for f in message.fields if f.name == 'timestamp']
+    if fields:
+        field = fields[0]
+        if (len(fields) != 1 or field.datatype != 8 or field.count != 1
+                or not 0 <= field.offset <= message.point_step - 8
+                or len(message.data) < message.point_step):
+            raise ValueError('invalid Livox point timestamp layout')
+        first, = struct.unpack_from('>d' if message.is_bigendian else '<d',
+                                    message.data, field.offset)
+        if not math.isfinite(first) or first <= 0:
+            raise ValueError('invalid Livox first-point acquisition time')
+        return int(first), True
+    return header_stamp, False
 
 
 class CollisionCloud(FootprintClearance, ReferenceCloud):
-    def receive(self, message, *, now):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.using_point_time = None
+        self.last_capture_ns = 0
+
+    def receive(self, message, *, now, fusion=False):
         try:
             if self.fault:
                 raise ValueError('cloud clock fault latched; restart after checking timing')
             stamp = message.header.stamp.sec*1_000_000_000 + message.header.stamp.nanosec
-            if stamp <= self.stamp:
-                self.fault = True
-                raise ValueError('cloud timestamp did not advance')
             if not math.isfinite(now) or now < self.received:
                 self.fault = True
                 raise ValueError('cloud monotonic clock regressed/invalid')
             if message.header.frame_id != 'livox_frame':
                 raise ValueError('unqualified cloud frame; expected livox_frame')
+            capture_ns = stamp
+            if fusion:
+                capture_ns, using_point_time = acquisition_time(message, stamp)
+                if self.using_point_time is not None and self.using_point_time != using_point_time:
+                    raise ValueError('cloud acquisition timestamp schema changed')
+                if capture_ns <= self.last_capture_ns:
+                    return False  # Replay or out-of-order scan cannot renew receipt freshness.
+            elif stamp <= self.stamp:
+                self.fault = True
+                raise ValueError('cloud timestamp did not advance')
             self.store_scan(message, stamp, now)
+            if fusion:
+                self.last_capture_ns = capture_ns
+                self.using_point_time = using_point_time
+            return True
         except (ValueError, TypeError) as exc:
             self.error = f'{self.side}: {exc}'
 

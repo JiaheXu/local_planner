@@ -5,6 +5,11 @@ using namespace local_planner;
 void check(bool value, const char* message) { if (!value) throw std::runtime_error(message); }
 int main() {
   PoseMpc solver;
+  auto precise = PoseMpc(.5,20,{.01,.02}).solve({.02,0.},.04,Point::Zero(),0.);
+  check(precise.success && precise.velocity.x()>.001 && precise.yaw_rate>.001,
+        "tighter tolerances keep both axes tracking");
+  check(PoseMpc::xy_cap(.10001)==.2 && PoseMpc::xy_cap(.1)==.1 &&
+        PoseMpc::xy_cap(.05)==.1 && PoseMpc::xy_cap(.03)==0., "10 cm XY band switch");
   for(int steps : {1, 12, 40}) {
     auto result=PoseMpc(.5,steps).solve({.3,0.},.1,Point::Zero(),0.);
     check(result.success && result.controls.size()==size_t(steps) && result.poses.size()==size_t(steps+1),
@@ -37,15 +42,15 @@ int main() {
   Eigen::Vector3d previous=Eigen::Vector3d::Zero(), pose=previous;
   for(size_t i=0;i<far.controls.size();++i) {
     const auto& u=far.controls[i];
-    check(u.head<2>().lpNorm<1>()<=.100001 && std::abs(u.z())<=.150001,"speed bounds");
+    check(u.head<2>().lpNorm<1>()<=.200001 && std::abs(u.z())<=.200001,"speed bounds");
     check((u-previous).head<2>().lpNorm<Eigen::Infinity>()<=.014001 && std::abs(u.z()-previous.z())<=.020001,"acceleration bounds");
     pose=PoseMpc::step(pose,u);
     check((pose-far.poses[i+1]).norm()<1e-8,"nonlinear trajectory agrees with controls");
     previous=u;
   }
   auto near=solver.solve({.05,0.},.08,{0.,0.},0.);
-  check(std::abs(far.controls.back().z()-.15)<1e-5,"50 percent faster angular ceiling");
-  check(std::abs(PoseMpc::yaw_cap(0.,1.)-.045)<1e-9,"terminal yaw envelope scales by 50 percent");
+  check(std::abs(far.controls.back().z()-.2)<1e-5,"normal angular ceiling");
+  check(std::abs(PoseMpc::yaw_cap(.1,1.)-.1)<1e-9,"near angular ceiling");
   check(solver.solve({1.,0.},1.,{0.,0.},.15).success,"accept previous yaw at new limit");
   check(near.success,near.error.c_str());
   check(near.controls.back().head<2>().norm()<far.controls.back().head<2>().norm(),"near goal translates slower");
@@ -55,7 +60,7 @@ int main() {
   auto wrap=solver.solve({0.,0.},2.*M_PI-.2,{0.,0.},0.);
   check(wrap.success && wrap.yaw_rate<0.,"shortest heading wrap");
   check(!solver.solve({0.,0.},NAN,{0.,0.},0.).success,"reject nonfinite yaw");
-  check(!solver.solve({0.,0.},1.,{0.,0.},.2).success,"reject previous yaw overspeed");
+  check(!solver.solve({0.,0.},1.,{0.,0.},.21).success,"reject previous yaw overspeed");
   PoseMpc deadline(1e-12);
   check(!deadline.solve({.1,0.},1.,{0.,0.},0.).success,"deadline fails closed");
   // Receding-horizon loop with actual body translation while turning.
@@ -66,12 +71,12 @@ int main() {
     Eigen::Rotation2Dd rotation(-pose.z());
     Point goal=rotation*(target.head<2>()-pose.head<2>());
     const double angle=std::atan2(std::sin(target.z()-pose.z()),std::cos(target.z()-pose.z()));
-    if(goal.norm()<=.03 && std::abs(angle)<=.05) {arrived=true;break;}
+    if(goal.norm()<=.03 && std::abs(angle)<=M_PI/90.) {arrived=true;break;}
     auto r=solver.solve(goal,angle,previous.head<2>(),previous.z());
     check(r.success,r.error.c_str());maximum_ms=std::max(maximum_ms,r.solve_ms);
     previous=r.controls.front();
     if(goal.norm()<=.03)previous.head<2>().setZero();
-    if(std::abs(angle)<=.05)previous.z()=0.;
+    if(std::abs(angle)<=M_PI/90.)previous.z()=0.;
     pose=PoseMpc::step(pose,previous);
   }
   check(arrived,"closed-loop pose arrival");

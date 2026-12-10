@@ -1,124 +1,204 @@
-"""ROS action admission and lifecycle for the existing local planner.
-
-All callbacks run on the planner's single-threaded executor. Execute awaits an
-rclpy Future; it must never block the sensor, planner, or cancellation callbacks.
-"""
+"""Global planner action endpoints and acknowledged single-goal dispatch."""
 from copy import deepcopy
 from dataclasses import dataclass, field
 import math
 import time
 
+from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import Path
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.task import Future
-from local_planner_interfaces.action import NavigateLocalGoal
+from local_planner.msg import CurrentGoal, CurrentGoalResult
+from local_planner_interfaces.action import FollowWaypointRoute, NavigateLocalGoal
+from receipt_feedback import validate_navigation
+from planner_process import positive_parameter
+from waypoint_route import WaypointRoute, within_pose_tolerance
 
-ACTION_NAME = '/cocomatrix/local_planner/navigate'
-READY_TIMEOUT_S = 5.0
+PREFIX = '/cocomatrix/local_planner'
+ACTION_NAME = PREFIX + '/navigate'
+ROUTE_ACTION_NAME = PREFIX + '/follow_waypoint_route'
+CURRENT = PREFIX + '/current_goal'
+RESULT = PREFIX + '/current_goal_result'
 
 
 @dataclass
 class _Goal:
     handle: object
     accepted_at: float
+    route: WaypointRoute = None
     future: Future = field(default_factory=Future)
-    started: bool = False
+    command: CurrentGoal = None
+    next_sequence: int = 0
+    temporary_entry_goal: bool = False
     cancel_pending: bool = False
+
+    @property
+    def intermediate(self):
+        return self.route is not None and (self.temporary_entry_goal or not self.route.final)
+
+    @property
+    def destination(self):
+        request = self.handle.request
+        return request.poses[request.target_index] if self.route else request.pose
+
+
+def planar_pose(pose):
+    p, q = pose.pose.position, pose.pose.orientation
+    if (pose.header.frame_id != 'map' or not all(map(math.isfinite, (p.x,p.y,p.z,q.x,q.y,q.z,q.w)))
+            or abs(p.z) > .001 or abs(q.x) > .001 or abs(q.y) > .001
+            or abs(math.hypot(q.z, q.w) - 1.) > .001):
+        raise ValueError('expected a finite planar map pose')
+    return p.x, p.y, 2*math.atan2(q.z, q.w)
+
+
+def tracking_pose(values, stamp):
+    x, y, yaw = values
+    message = PoseStamped()
+    message.header.frame_id = 'map'
+    message.header.stamp = stamp
+    message.pose.position.x, message.pose.position.y = x, y
+    message.pose.orientation.z = math.sin(yaw/2)
+    message.pose.orientation.w = math.cos(yaw/2)
+    return message
 
 
 class GoalActionServer:
-    def __init__(self, node, *, action_node=None):
+    def __init__(self, node, allow_routes=True):
         self.node = node
+        self.goal_position_tolerance = positive_parameter(node, 'goal_position_tolerance_m', .03)
+        self.entry_step = positive_parameter(node, 'route_entry_step_m', 2.5, maximum=3.)
+        self.handoff_position = positive_parameter(node, 'waypoint_handoff_position_m', .15)
+        self.handoff_yaw = positive_parameter(node, 'waypoint_handoff_yaw_rad', math.radians(10), maximum=math.pi)
+        if self.entry_step <= self.handoff_position:
+            raise ValueError('route_entry_step_m must exceed waypoint_handoff_position_m to make progress')
+        self.ready_timeout = positive_parameter(node, 'goal_ready_timeout_s', 5.)
+        self.allow_routes = allow_routes
         self.active = None
         self.goals = {}
         self.closed = False
-        self.server = ActionServer(
-            action_node if action_node is not None else node, NavigateLocalGoal, ACTION_NAME,
-            execute_callback=self.execute_callback,
-            goal_callback=self.goal_callback,
-            handle_accepted_callback=self.handle_accepted_callback,
-            cancel_callback=self.cancel_callback)
+        callbacks = dict(execute_callback=self.execute_callback,
+                         handle_accepted_callback=self.accept, cancel_callback=self.cancel)
+        self.server = ActionServer(node, NavigateLocalGoal, ACTION_NAME,
+                                   goal_callback=self.validate_goal, **callbacks)
+        self.route_server = ActionServer(node, FollowWaypointRoute, ROUTE_ACTION_NAME,
+                                         goal_callback=self.validate_route, **callbacks)
+        self.sender = node.create_publisher(CurrentGoal, CURRENT, 10)
+        self.results = node.create_subscription(CurrentGoalResult, RESULT, self.result, 10)
+        self.route_path = node.create_publisher(Path, PREFIX + '/route_remaining', 1)
+        self.route_target = node.create_publisher(Path, PREFIX + '/route_lookahead', 1)
         self.timer = node.create_timer(.05, self.tick)
 
-    def goal_callback(self, request):
-        pose = request.pose
-        p, q = pose.pose.position, pose.pose.orientation
-        values = (p.x, p.y, p.z, q.x, q.y, q.z, q.w)
-        valid = (not self.closed and pose.header.frame_id == 'map'
-                 and all(math.isfinite(value) for value in values)
-                 and abs(p.z) <= .001 and abs(q.x) <= .001 and abs(q.y) <= .001
-                 and abs(math.hypot(q.z, q.w) - 1.) <= .001)
-        return GoalResponse.ACCEPT if valid else GoalResponse.REJECT
+    def validate_goal(self, request):
+        try:
+            planar_pose(request.pose)
+        except ValueError:
+            return GoalResponse.REJECT
+        return GoalResponse.REJECT if self.closed else GoalResponse.ACCEPT
 
-    def handle_accepted_callback(self, handle):
-        previous = self.active
-        if previous is not None:
-            self._finish(previous, 'aborted', 'superseded by a new action goal')
-        # Clear planner state and publish zero before the replacement may start.
-        self.node.cancel(reason='new action goal accepted')
-        goal = _Goal(handle, time.monotonic())
-        self.goals[id(handle)] = goal
-        self.active = goal
+    def make_route(self, request):
+        return WaypointRoute([planar_pose(p) for p in request.poses], request.target_index,
+                             entry_step=self.entry_step,
+                             goal_position_tolerance=self.goal_position_tolerance)
+
+    def validate_route(self, request):
+        if self.closed or not self.allow_routes:
+            return GoalResponse.REJECT
+        try:
+            self.make_route(request)
+        except ValueError:
+            return GoalResponse.REJECT
+        return GoalResponse.ACCEPT
+
+    def accept(self, handle):
+        if self.active:
+            state = 'canceled' if self.active.handle.is_cancel_requested else 'aborted'
+            self.finish(self.active, state, 'superseded by a new action goal')
+        route = self.make_route(handle.request) if hasattr(handle.request, 'poses') else None
+        self.active = _Goal(handle, time.monotonic(), route)
+        self.goals[id(handle)] = self.active
         handle.execute()
 
     async def execute_callback(self, handle):
-        goal = self.goals[id(handle)]
         try:
-            return await goal.future
+            return await self.goals[id(handle)].future
         finally:
             self.goals.pop(id(handle), None)
 
-    def cancel_callback(self, handle):
-        goal = self.goals.get(id(handle))
-        if goal is None or goal is not self.active or goal.future.done():
+    def stop_current(self, goal):
+        if goal.command is not None:
+            stop = deepcopy(goal.command)
+            stop.cancel = True
+            self.sender.publish(stop)
+            goal.command = None
+
+    def cancel(self, handle):
+        goal = self.active
+        if goal is None or goal.handle is not handle:
             return CancelResponse.REJECT
         goal.cancel_pending = True
-        self.node.cancel(reason='action cancellation requested')
-        # Humble sets CANCELING only after this callback returns ACCEPT.
+        self.stop_current(goal)
         return CancelResponse.ACCEPT
 
-    def _finish(self, goal, state, reason):
+    def finish(self, goal, state, message):
         if goal.future.done():
             return
-        result = NavigateLocalGoal.Result()
-        result.success = state == 'succeeded'
-        result.message = reason
-        # Terminal transitions publish ROS status; shutdown may already have
-        # invalidated the context. Still release our suspended execute task.
         if self.node.context.ok():
+            self.stop_current(goal)
+            if goal.route:
+                empty = Path()
+                empty.header.frame_id = 'map'
+                self.route_path.publish(empty)
+                self.route_target.publish(empty)
             if state == 'succeeded':
                 goal.handle.succeed()
             elif state == 'canceled':
                 goal.handle.canceled()
             else:
                 goal.handle.abort()
-        goal.future.set_result(result)
-        if self.active is goal:
-            self.active = None
+        action = FollowWaypointRoute if goal.route else NavigateLocalGoal
+        goal.future.set_result(action.Result(success=state == 'succeeded', message=message))
+        self.active = None
 
-    def _ready(self, now):
-        if not self.node.ignore_lidar:
-            # goal() normally selects this source, but ready() needs it first.
-            from collision_feedback import choose_collision_source
-            self.node.selected_lidar = choose_collision_source(
-                self.node.collision_inputs, now, self.node.nav.stamp,
-                check_publishers=self.node.collision_publishers,
-                mode=self.node.collision_lidar)
-            self.node.use_collision_sample()
-        return self.node.ready(now)
+    def issue(self, goal, chassis_pose):
+        stamp = self.node.get_clock().now().to_msg()
+        route = goal.route
+        if route:
+            target, goal.temporary_entry_goal = route.command_target(chassis_pose)
+            pose = tracking_pose(target, stamp)
+            remaining = [tracking_pose(route.sample(s), stamp) for s in route.pending[route.index:]]
+            self.route_path.publish(Path(header=pose.header, poses=remaining))
+            self.route_target.publish(Path(header=pose.header, poses=[pose]))
+        else:
+            pose = deepcopy(goal.destination)
+            pose.header.stamp = stamp
+        goal.command = CurrentGoal(goal_id=bytes(goal.handle.goal_id.uuid).hex(),
+            sequence=goal.next_sequence, pose=pose, follow_segment=bool(route and route.index > 0))
+        goal.next_sequence += 1
+        self.sender.publish(goal.command)
+        self.node.get_logger().info(f'Published current goal sequence {goal.command.sequence} '
+                                    f'for {goal.command.goal_id[:8]}')
 
-    def _feedback(self, goal, state):
-        feedback = NavigateLocalGoal.Feedback()
-        feedback.state = state
-        feedback.distance_remaining = math.nan
-        feedback.yaw_error = math.nan
-        pose = self.node.nav.pose
-        if pose is not None and all(math.isfinite(value) for value in pose):
-            target = goal.handle.request.pose.pose
-            feedback.distance_remaining = math.hypot(
-                target.position.x - pose[0], target.position.y - pose[1])
-            yaw_error = 2 * math.atan2(target.orientation.z, target.orientation.w) - pose[2]
-            feedback.yaw_error = math.atan2(math.sin(yaw_error), math.cos(yaw_error))
-        goal.handle.publish_feedback(feedback)
+    def local_connected(self):
+        publishers = self.node.get_publishers_info_by_topic(RESULT)
+        if len(publishers) != 1:
+            return False
+        owner = publishers[0]
+        return any(sub.node_name == owner.node_name and sub.node_namespace == owner.node_namespace
+                   for sub in self.node.get_subscriptions_info_by_topic(CURRENT))
+
+    def result(self, reply):
+        goal = self.active
+        if not goal or not goal.command or goal.cancel_pending or goal.handle.is_cancel_requested:
+            return
+        if (reply.goal_id, reply.sequence) != (goal.command.goal_id, goal.command.sequence):
+            return
+        if self.node.count_publishers(RESULT) != 1:
+            self.finish(goal, 'aborted', 'conflicting local planner result publishers')
+            return
+        if reply.reached and goal.intermediate:
+            return
+        goal.command = None
+        self.finish(goal, 'succeeded' if reply.reached else 'aborted', reply.message)
 
     def tick(self):
         goal = self.active
@@ -126,50 +206,51 @@ class GoalActionServer:
             return
         if goal.cancel_pending or goal.handle.is_cancel_requested:
             if goal.handle.is_cancel_requested:
-                if not goal.cancel_pending:
-                    self.node.cancel(reason='action cancellation requested')
-                self._finish(goal, 'canceled', 'action cancellation requested')
+                self.finish(goal, 'canceled', 'action cancellation requested')
             return
-        if not goal.started:
-            now = time.monotonic()
-            try:
-                self._ready(now)
-            except ValueError as exc:
-                reason = 'waiting for navigation: ' + str(exc)
-                if now - goal.accepted_at >= READY_TIMEOUT_S:
-                    reason = 'navigation readiness timeout: ' + str(exc)
-                    self.node.cancel(reason=reason)
-                    self._finish(goal, 'aborted', reason)
-                else:
-                    self._feedback(goal, reason)
-                return
-            if now - goal.accepted_at >= READY_TIMEOUT_S:
-                reason = 'navigation readiness timeout: 5 s after acceptance'
-                self.node.cancel(reason=reason)
-                self._finish(goal, 'aborted', reason)
-                return
-            message = deepcopy(goal.handle.request.pose)
-            # PC validates the RViz stamp. Only Orin's own clock is comparable
-            # with the planner clock; action admission bounds the local wait.
-            message.header.stamp = self.node.get_clock().now().to_msg()
-            goal.started = True
-            self.node.goal(message)
-        if self.node.session.goal is None:
-            reason = self.node.session.reason or 'planner cleared goal'
-            completed = reason.startswith(('goal pose reached within ', 'closest reachable point; '))
-            state = 'succeeded' if completed else 'aborted'
-            self._finish(goal, state, reason)
+        now = time.monotonic()
+        route = goal.route
+        try:
+            if not self.local_connected():
+                raise ValueError('waiting for local planner goal interface')
+            pose = validate_navigation(self.node.nav.fields(now))
+            if route and not route.pending:
+                route.start(pose)
+            elif route:
+                route.observe(pose)
+        except ValueError as exc:
+            if goal.command or (route and route.pending) or now-goal.accepted_at >= self.ready_timeout:
+                self.finish(goal, 'aborted', str(exc))
             return
-        self._feedback(goal, 'planning: ' + self.node.session.reason)
+        if goal.command is None:
+            self.issue(goal, pose)
+        elif goal.intermediate and within_pose_tolerance(
+                pose, planar_pose(goal.command.pose), self.handoff_position, self.handoff_yaw):
+            if not goal.temporary_entry_goal:
+                route.advance(pose)
+            self.issue(goal, pose)
+        action = FollowWaypointRoute if route else NavigateLocalGoal
+        feedback = action.Feedback()
+        if route and route.final_pose_control:
+            feedback.state = 'aligning final waypoint pose'
+        elif route and route.joining:
+            feedback.state = 'approaching nearest recorded waypoint'
+        else:
+            feedback.state = (f'tracking waypoint {route.index+1}/{len(route.pending)}'
+                              if route else 'tracking current goal')
+        x, y, yaw = planar_pose(goal.destination)
+        feedback.yaw_error = math.remainder(yaw-pose[2], math.tau)
+        feedback.distance_remaining = route.remaining if route else math.hypot(x-pose[0], y-pose[1])
+        if route:
+            feedback.segment_index = route.segment_index
+            feedback.direction = route.direction
+            feedback.lookahead = goal.command.pose
+        goal.handle.publish_feedback(feedback)
 
     def close(self):
-        if self.closed:
-            return
         self.closed = True
         self.timer.cancel()
-        if self.node.context.ok():
-            self.node.cancel(reason='Orin basic planner shutting down')
-        if self.active is not None:
-            self._finish(self.active, 'aborted', 'Orin basic planner shutting down')
+        if self.active:
+            self.finish(self.active, 'aborted', 'global planner shutting down')
+        self.route_server.destroy()
         self.server.destroy()
-        self.node.destroy_timer(self.timer)

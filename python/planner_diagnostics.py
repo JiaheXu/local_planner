@@ -1,5 +1,6 @@
 """Read-only terminal diagnostics; never changes control or publishes commands."""
 import math
+import time
 
 
 def number(value, unit='', digits=0):
@@ -11,7 +12,8 @@ def number(value, unit='', digits=0):
 def vector(value):
     if value is None:
         return 'n/a'
-    return '[' + ','.join(number(v, digits=3) for v in value) + ']'
+    x, y, yaw = (number(v, digits=1) for v in value)
+    return f'[{x} {y}, {yaw}]'
 
 
 class PlannerDiagnostics:
@@ -51,5 +53,5 @@ class PlannerDiagnostics:
             description += '; waiting for navigation'
         # Keep even multiline errors on a single terminal line.
         description = ' '.join(description.split())
-        self.write(f"[local+planner]: {{cmd_vel}} {vector(status.get('command'))}, "
-                   f"status{{{description}}}")
+        self.write(f"[{time.strftime('%H-%M:%S')}]: cmd_vel:{vector(status.get('command'))} "
+                   f"status: {description}")

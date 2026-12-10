@@ -8,17 +8,21 @@ MAX_CLOUD_AGE_NS = 2_000_000_000
 
 
 class CollisionCloud:
-    def __init__(self, side, mount, clock, *, neighbor_radius_m=0.):
+    def __init__(self, side, mount, clock, *, neighbor_radius_m=0., cluster_min_points=2):
         self.side, self.mount, self.clock = side, mount, clock
         if not math.isfinite(neighbor_radius_m) or neighbor_radius_m < 0.:
             raise ValueError('LiDAR neighbor radius must be finite and nonnegative')
         self.neighbor_radius_m = neighbor_radius_m
+        if type(cluster_min_points) is not int or not 2 <= cluster_min_points <= 16:
+            raise ValueError('LiDAR cluster minimum must be an integer from 2 to 16')
+        self.cluster_min_points = cluster_min_points
         self.stamp, self.received = 0, -math.inf
         self.fault, self.error = False, f'waiting for {side} cloud'
         self.points = np.empty((0, 2))
 
     def store_scan(self, message, stamp, now):
-        points = obstacle_points(cloud_xyz(message), self.mount, neighbor_radius_m=self.neighbor_radius_m)
+        points = obstacle_points(cloud_xyz(message), self.mount, neighbor_radius_m=self.neighbor_radius_m,
+                                 cluster_min_points=self.cluster_min_points)
         self.points, self.stamp, self.received = points, stamp, now
         self.error = (f'{self.side}: no supported obstacle returns'
                       if self.neighbor_radius_m > 0 and not len(points) else '')

@@ -49,7 +49,7 @@ def test_relative_goal_and_path_following_at_nonzero_map_pose():
 def test_arrival_uses_actual_goal_not_short_local_path_endpoint():
     from local_planner_core import follow
     path = np.array([[0., 0.], [.1, 0.]])
-    assert follow((.2, 0.), (0., 0., 0.), path)[0] == .10
+    assert follow((.2, 0.), (0., 0., 0.), path)[0] == .20
     assert follow((.2, 0.), (.169, 0., 0.), path)[2] is False
     assert follow((.2, 0.), (.171, 0., 0.), path) == (0., 0., True)
 
@@ -57,7 +57,7 @@ def test_arrival_uses_actual_goal_not_short_local_path_endpoint():
 def test_turning_slows_translation_and_caps_yaw():
     from local_planner_core import follow
     vx, wz, arrived = follow((0., 1.), (0., 0., 0.), np.array([[0., 0.], [0., .3]]))
-    assert vx == 0. and wz == .1 and not arrived
+    assert vx == 0. and wz == .2 and not arrived
 
 
 @pytest.mark.parametrize('obstacle', [[.35, 0.], [.2, .2], [.1, -.3]])
@@ -166,7 +166,7 @@ def test_goal_sequence_faces_goal_drives_then_aligns_final_yaw():
     sequence = GoalSequence()
     sequence.begin((0., 1.), -.5)
     phase, wz, done = sequence.update((0., 0., 0.))
-    assert (phase, wz, done) == ('rotate_to_goal', .1, False)
+    assert (phase, wz, done) == ('rotate_to_goal', .2, False)
     assert sequence.update((0., 0., math.pi / 2)) == ('drive', 0., False)
     assert sequence.update((0., .98, math.pi / 2)) == ('rotate_to_yaw', -.1, False)
     assert sequence.update((0., .98, -.48)) == ('done', 0., True)
@@ -177,10 +177,12 @@ def test_rotation_goal_behind_and_shortest_yaw_wrap():
     sequence = GoalSequence()
     sequence.begin((-1., 0.), -math.pi + .02)
     phase, wz, done = sequence.update((0., 0., 0.))
-    assert phase == 'rotate_to_goal' and abs(wz) == .1 and not done
+    assert phase == 'rotate_to_goal' and abs(wz) == .2 and not done
     assert sequence.update((0., 0., math.pi)) == ('drive', 0., False)
-    # Across ±pi, final yaw error is 0.04 rad, not almost a full revolution.
-    assert sequence.update((-.98, 0., math.pi - .02)) == ('done', 0., True)
+    # Across ±pi, turn the short remaining 0.04 rad until within 2 degrees.
+    phase, wz, done = sequence.update((-.98, 0., math.pi - .02))
+    assert phase == 'rotate_to_yaw' and wz == pytest.approx(.04) and not done
+    assert sequence.update((-.98, 0., math.pi - .01)) == ('done', 0., True)
 
 
 def test_rotation_only_goal_and_position_drift_restart_approach():

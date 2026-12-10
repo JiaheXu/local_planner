@@ -12,11 +12,11 @@ int main() {
   auto r = solver.solve({1., 0.}, {}, {0., 0.});
   require(r.success && !r.blocked, r.error.c_str());
   require(r.velocity.x() > 0. && std::abs(r.velocity.y()) < 1e-5, "forward command");
-  require(std::abs(r.controls.back().x() - .1) < 1e-5, "0.1 m/s speed");
+  require(std::abs(r.controls.back().x() - .2) < 1e-5, "0.2 m/s speed");
   Eigen::Vector2d last = Eigen::Vector2d::Zero(), position = last;
   for (size_t i = 0; i < r.controls.size(); ++i) {
     const auto& u = r.controls[i];
-    require(u.lpNorm<1>() <= .100001, "speed cap");
+    require(u.lpNorm<1>() <= .200001, "speed cap");
     require((u-last).lpNorm<Eigen::Infinity>() <= .014001, "acceleration cap");
     position += .1*u;
     require((position-r.path[i+1]).norm() < 1e-7, "prediction integration");
@@ -39,7 +39,7 @@ int main() {
   require(r.success && r.velocity.x() < 0., "reset old goal");
   require(!solver.solve({std::numeric_limits<double>::quiet_NaN(),0.}, {}, {0.,0.}).success, "invalid goal");
   require(!solver.solve({1.,0.}, {{0.,std::numeric_limits<double>::infinity()}}, {0.,0.}).success, "invalid point");
-  require(!solver.solve({1.,0.}, {}, {.11,0.}).success, "invalid previous velocity");
+  require(!solver.solve({1.,0.}, {}, {.21,0.}).success, "invalid previous velocity");
   PlanarMpc deadline(1e-12);
   require(!deadline.solve({1.,0.}, {}, {0.,0.}).success, "deadline must reject result");
   PlanarMpc iterations(.04, 1);

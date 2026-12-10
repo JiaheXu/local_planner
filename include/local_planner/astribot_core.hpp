@@ -1,5 +1,6 @@
 #pragma once
 
+#include "local_planner/speed_limits.hpp"
 #include <Eigen/Geometry>
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
@@ -250,7 +251,8 @@ struct GoalSequence {
     if (!near && two_way && std::cos(desired-pose.z())<0.) desired+=M_PI;
     double error=std::atan2(std::sin(desired-pose.z()),std::cos(desired-pose.z()));
     if (std::abs(error)<=.05) { phase=near ? "done" : "drive"; return {0,near}; }
-    return {std::max(-.1,std::min(.1,error)),false};
+    const double cap=local_planner::speed_limit(delta.norm());
+    return {std::max(-cap,std::min(cap,error)),false};
   }
 };
 struct PathSession {
@@ -293,8 +295,8 @@ inline Point follow(const Point &goal,const Pose &pose,const Path &path,bool two
   double angle=std::atan2(local.y(),local.x());
   const bool reverse=two_way && local.x()<0.;
   if(reverse) angle=std::atan2(-local.y(),-local.x());
-  const double speed=remaining<=.20 ? .10 : .20;
+  const double speed=local_planner::speed_limit(remaining);
   return Point(std::abs(angle)<=.35 && local.squaredNorm()>1e-24 ? (reverse ? -speed : speed) : 0.,
-               std::max(-.1,std::min(.1,angle)));
+               std::max(-speed,std::min(speed,angle)));
 }
 }  // namespace astribot

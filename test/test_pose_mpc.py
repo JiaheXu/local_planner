@@ -42,32 +42,23 @@ def test_bad_pose_prediction_rejected(bad):
     with pytest.raises(ValueError):validate_pose_prediction(path,command,(0.,0.,0.))
 
 
-def test_angular_cap_tapers_with_position_and_heading_without_stalling_rotation():
-    from pose_mpc import limit_goal_yaw_rate
-    far=limit_goal_yaw_rate(.15,(0.,0.,0.),(1.,0.),1.)
-    near=limit_goal_yaw_rate(.15,(0.,0.,0.),(.05,0.),1.)
-    at_goal=limit_goal_yaw_rate(.15,(0.,0.,0.),(0.,0.),1.)
-    small_error=limit_goal_yaw_rate(.15,(0.,0.,0.),(1.,0.),.06)
-    assert far==.15 and 0.<near<at_goal<far and small_error==pytest.approx(.072)
-    assert limit_goal_yaw_rate(.1,(0.,0.,math.pi-.01),(0.,0.),-math.pi+.01)==0.
-
-
 @pytest.mark.parametrize('sign', [-1., 1.])
-def test_final_yaw_speed_doubles_only_after_position_arrival(sign):
+@pytest.mark.parametrize('distance,cap', [(1.,.20), (.10001,.20), (.10,.10), (0.,.10)])
+def test_yaw_speed_bands(distance, cap, sign):
     from pose_mpc import limit_goal_yaw_rate
-    assert limit_goal_yaw_rate(sign*.15,(0.,0.,0.),(0.,0.),sign) == pytest.approx(sign*.09)
-    assert limit_goal_yaw_rate(sign*.15,(0.,0.,0.),(.03,0.),sign) == pytest.approx(sign*.111)
-    assert limit_goal_yaw_rate(sign*.15,(0.,0.,0.),(.06,0.),sign) == pytest.approx(sign*.066)
-    # Do not amplify a solver command or defeat its acceleration ramp.
-    assert limit_goal_yaw_rate(sign*.02,(0.,0.,0.),(0.,0.),sign) == pytest.approx(sign*.02)
-    assert limit_goal_yaw_rate(sign*.1,(0.,0.,0.),(0.,0.),sign*.04) == 0.
+    pose, goal = (0.,0.,0.), (distance,0.)
+    assert limit_goal_yaw_rate(sign*.25,pose,goal,sign) == pytest.approx(sign*cap)
+    assert limit_goal_yaw_rate(sign*.02,pose,goal,sign) == pytest.approx(sign*.02)
+    assert limit_goal_yaw_rate(sign*.1,pose,goal,sign*.03) == 0.
+    assert limit_goal_yaw_rate(sign*.1,pose,goal,sign*.04) == pytest.approx(sign*.1)
+    assert limit_goal_yaw_rate(.1,(0.,0.,math.pi-.01),goal,-math.pi+.01) == 0.
 
 
 @pytest.mark.parametrize('sign', [-1., 1.])
 def test_prediction_accepts_new_angular_limit_and_rejects_overspeed(sign):
     from pose_mpc import validate_pose_prediction
-    path, command = trajectory(sign*.15)
-    validate_pose_prediction(path, command, (.01, 0., sign*.15))
-    path, command = trajectory(sign*.16)
+    path, command = trajectory(sign*.20)
+    validate_pose_prediction(path, command, (.01, 0., sign*.20))
+    path, command = trajectory(sign*.21)
     with pytest.raises(ValueError):
-        validate_pose_prediction(path, command, (.01, 0., sign*.15))
+        validate_pose_prediction(path, command, (.01, 0., sign*.20))

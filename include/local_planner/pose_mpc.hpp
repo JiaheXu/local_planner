@@ -20,26 +20,38 @@ struct PositionBound {
   double limit;
 };
 
+struct GoalTolerance {
+  double position, yaw;
+  GoalTolerance(double position_m=.03, double yaw_rad=M_PI/90.) : position(position_m), yaw(yaw_rad) {
+    if (!std::isfinite(position) || position <= 0. ||
+        !std::isfinite(yaw) || yaw <= 0. || yaw > M_PI)
+      throw std::invalid_argument("invalid goal position or yaw tolerance");
+  }
+};
+
 // Body-velocity tracking MPC. One sequential-QP linearization per request;
 // return the nonlinear rollout, not the affine approximation, for validation.
 class PoseMpc {
  public:
+  static constexpr double held_command_seconds = 2.;
   static int checked_steps(std::int64_t steps) {
     if (steps < 1 || steps > 100)
       throw std::invalid_argument("mpc_prediction_steps must be an integer from 1 to 100");
     return static_cast<int>(steps);
   }
-  explicit PoseMpc(double deadline=.04, std::int64_t steps=20)
-      : deadline_(deadline), horizon(checked_steps(steps)) {}
+  explicit PoseMpc(double deadline=.04, std::int64_t steps=20, GoalTolerance tolerance={})
+      : deadline_(deadline), horizon(checked_steps(steps)), tolerance_(tolerance) {}
   static Eigen::Vector3d step(const Eigen::Vector3d& p,const Eigen::Vector3d& u) {
     Eigen::Vector3d next=p;
     next.head<2>()+=.1*(Eigen::Rotation2Dd(p.z())*u.head<2>());
     next.z()+=.1*u.z();
     return next;
   }
-  static double xy_cap(double distance) {return distance<=.03 ? 0. : std::min(.1,.6*distance);}
-  static double yaw_cap(double distance,double error) {
-    return std::abs(error)<=.05 ? 0. : std::min({.15,.045+.105*std::min(distance/.3,1.),1.2*std::abs(error)});
+  static double xy_cap(double distance, double tolerance=GoalTolerance{}.position) {
+    return distance<=tolerance ? 0. : speed_limit(distance);
+  }
+  static double yaw_cap(double distance,double error,double tolerance=GoalTolerance{}.yaw) {
+    return std::abs(error)<=tolerance ? 0. : speed_limit(distance);
   }
   PoseMpcResult solve(const Point& goal,double goal_yaw,const Point& previous,double previous_yaw,
                       const Points& reference={}, const std::vector<PositionBound>& corridor={}) {
@@ -47,8 +59,8 @@ class PoseMpc {
     const auto start=Clock::now();
     auto elapsed=[&]() {return std::chrono::duration<double>(Clock::now()-start).count();};
     auto fail=[&](const std::string& error) {PoseMpcResult r;r.error=error;r.solve_ms=1000.*elapsed();return r;};
-    if(!goal.allFinite() || goal.norm()>10. || !previous.allFinite() || previous.lpNorm<1>()>.100001
-       || !std::isfinite(goal_yaw) || !std::isfinite(previous_yaw) || std::abs(previous_yaw)>.150001
+    if(!goal.allFinite() || goal.norm()>10. || !previous.allFinite() || previous.lpNorm<1>()>kNormalSpeed+1e-6
+       || !std::isfinite(goal_yaw) || !std::isfinite(previous_yaw) || std::abs(previous_yaw)>kNormalSpeed+1e-6
        || !std::isfinite(deadline_) || deadline_<=0.)return fail("invalid pose MPC input");
     if(!reference.empty() && reference.size()!=static_cast<size_t>(horizon))return fail("invalid pose reference horizon");
     for(const auto& p:reference)
@@ -99,8 +111,8 @@ class PoseMpc {
       const double time=.1*(i+1);
       const double braking_xy=std::max(0.,std::abs(prev.x())-.14*time)+std::max(0.,std::abs(prev.y())-.14*time);
       const double braking_yaw=std::max(0.,std::abs(prev.z())-.2*time);
-      bounds.segment<4>(6*i).setConstant(std::max(xy_cap(distance),braking_xy));
-      bounds.segment<2>(6*i+4).setConstant(std::max(yaw_cap(distance,goal_yaw),braking_yaw));
+      bounds.segment<4>(6*i).setConstant(std::max(xy_cap(distance,tolerance_.position),braking_xy));
+      bounds.segment<2>(6*i+4).setConstant(std::max(yaw_cap(distance,goal_yaw,tolerance_.yaw),braking_yaw));
       nominal=step(nominal,prev);
     }
     // Dispatch also checks a held command over 2 s. Constrain its straight
@@ -108,13 +120,13 @@ class PoseMpc {
     // The coordinator still checks the actual curved sweep after limiting.
     for(size_t j=0;j<corridor.size();++j) {
       const int row=corridor_start+horizon*corridor.size()+j;
-      A.block<1,2>(row,0)=2.*corridor[j].normal.transpose();
+      A.block<1,2>(row,0)=held_command_seconds*corridor[j].normal.transpose();
       bounds(row)=corridor[j].limit;
     }
     A.middleRows(accel_start,variables)=D;
     A.middleRows(accel_start+variables,variables)=-D;
     for(int i=0;i<variables;++i) {
-      const double delta=i%3==2?.02:.014;
+      const double delta=i%3==2?.02:PlanarMpc::acceleration*PlanarMpc::dt;
       bounds(accel_start+i)=delta+d0(i);
       bounds(accel_start+variables+i)=delta-d0(i);
     }
@@ -175,8 +187,8 @@ class PoseMpc {
       Eigen::Vector3d control=u.segment<3>(3*i);
       // Remove numerical overshoot at hard speed boundaries.
       const double l1=control.head<2>().lpNorm<1>();
-      if(l1>.1)control.head<2>()*=.1/l1;
-      control.z()=std::max(-.15,std::min(.15,control.z()));
+      if(l1>kNormalSpeed)control.head<2>()*=kNormalSpeed/l1;
+      control.z()=std::max(-kNormalSpeed,std::min(kNormalSpeed,control.z()));
       result.controls.push_back(control);p=step(p,control);result.poses.push_back(p);
     }
     if(elapsed()>deadline_)return fail("pose MPC deadline exceeded");
@@ -186,5 +198,6 @@ class PoseMpc {
  private:
   double deadline_;
   const int horizon;
+  const GoalTolerance tolerance_;
 };
 } // namespace local_planner

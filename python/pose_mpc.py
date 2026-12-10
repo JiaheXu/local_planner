@@ -1,20 +1,17 @@
 """No-obstacle pose MPC boundary checks and terminal angular envelope."""
 import math
 import numpy as np
+from speed_limits import NORMAL_SPEED, speed_limit
 
 
-def limit_goal_yaw_rate(rate, pose, goal, target_yaw):
+def limit_goal_yaw_rate(rate, pose, goal, target_yaw, tolerance=math.radians(2)):
     if not all(math.isfinite(v) for v in (rate, *pose, *goal, target_yaw)):
         raise ValueError('nonfinite terminal yaw input')
     error=math.atan2(math.sin(target_yaw-pose[2]), math.cos(target_yaw-pose[2]))
-    if abs(error)<=.05:
+    if abs(error)<=tolerance:
         return 0.
     distance=math.hypot(goal[0]-pose[0],goal[1]-pose[1])
-    # Translation stops inside the planner's 3 cm arrival tolerance. Allow
-    # twice the terminal yaw envelope there, without amplifying MPC commands
-    # or changing the 0.15 rad/s global bound and acceleration ramp.
-    terminal_scale=2. if distance<=.03 else 1.
-    cap=min(.15,terminal_scale*(.045+.105*min(distance/.3,1.)),terminal_scale*1.2*abs(error))
+    cap = speed_limit(distance)
     return max(-cap,min(cap,rate))
 
 
@@ -38,8 +35,8 @@ def validate_pose_prediction(path, command, previous, steps=20):
     changes=np.diff(np.vstack([previous,controls]),axis=0)
     if (not np.isfinite(first).all() or not np.isfinite(previous).all()
             or np.max(np.abs(first-controls[0]))>1e-6
-            or np.max(np.sum(np.abs(controls[:,:2]),axis=1))>.100001
-            or np.max(np.abs(controls[:,2]))>.150001
+            or np.max(np.sum(np.abs(controls[:,:2]),axis=1))>NORMAL_SPEED + 1e-6
+            or np.max(np.abs(controls[:,2]))>NORMAL_SPEED + 1e-6
             or np.max(np.abs(changes[:,:2]))>.014001
             or np.max(np.abs(changes[:,2]))>.020001):
         raise ValueError('pose MPC command/prediction bounds disagree')

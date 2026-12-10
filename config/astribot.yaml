@@ -2,6 +2,15 @@
   ros__parameters:
     # Drive-stage backend. Both backends retain initial/final in-place rotations.
     planner_backend: mpc
+    # Arrival requires both limits on the same chassis odometry sample.
+    goal_position_tolerance_m: 0.03
+    goal_yaw_tolerance_rad: 0.03490658503988659  # 2 degrees
+    # Time allowed to acquire the navigation inputs for a new goal.
+    goal_ready_timeout_s: 5.0
+    # Finish a blocked goal after this interval with less than this much motion.
+    blocked_window_s: 3.0
+    blocked_position_change_m: 0.20
+    blocked_yaw_change_rad: 0.20
     # Pose MPC horizon in 0.1 s steps. Read by planner and coordinator at startup.
     mpc_prediction_steps: 40
     # Standalone default. The Orin coordinator uses both clouds (override below).
@@ -11,10 +20,11 @@
     python_collision_checks_enabled: true
     # XY disks in metres. A collision occurs when the center distance is <= their summed radii.
     chassis_clearance_m: 0.30
-    lidar_obstacle_radius_m: 0.01
-    # Each LiDAR requires another return within this 3D distance in its own scan.
-    # Zero disables singleton removal. This is independent of the obstacle disk radius.
+    lidar_obstacle_radius_m: 0.0  # Hard limit: 0.30 m from the chassis center to each retained point.
+    # Group returns connected within this 3D distance, independently per sensor and scan.
+    # A zero radius disables clustering. Minimum includes the return itself.
     front_lidar_neighbor_radius_m: 0.05
+    lidar_cluster_min_points: 6
     # Soft MPC proximity cost beyond the hard collision radius, in metres.
     route_obstacle_margin_m: 0.30
     route_obstacle_cost_weight: 4.0
@@ -44,6 +54,13 @@
     pathCropByGoal: true
     goalCloseDis: 3.0
     goalClearRange: 0.55
+
+/astribot_global_planner:
+  ros__parameters:
+    waypoint_handoff_position_m: 0.15
+    waypoint_handoff_yaw_rad: 0.17453292519943295  # 10 degrees
+    # Maximum approach step toward the first saved waypoint (local goal limit is 3 m).
+    route_entry_step_m: 2.5
 
 /astribot_orin_planner:
   ros__parameters:

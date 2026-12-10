@@ -118,7 +118,7 @@ void cloud_contract() {
 void motion() {
   GoalSequence seq;
   seq.begin(Point(0,1),0.);
-  check(seq.update(Pose::Zero()).first==.1 && seq.phase=="rotate_to_goal","initial turn");
+  check(seq.update(Pose::Zero()).first==.2 && seq.phase=="rotate_to_goal","initial turn");
   seq.update(Pose(0,0,M_PI_2));
   check(seq.phase=="drive","drive transition");
   check(seq.update(Pose(0,1,M_PI_2)).first==-.1 && seq.phase=="rotate_to_yaw","final turn");
@@ -140,7 +140,7 @@ void motion() {
   auto xy=world_point(Point(1,0),pose);
   check(relative_goal(xy,pose).isApprox(Point(1,0)),"world path anchor");
   check(follow(xy,pose,{pose.head<2>(),xy}).isApprox(Point(.20,0),1e-8),"follow transformed path");
-  check(follow(Point(-.20,0),Pose::Zero(),{Point::Zero(),Point(-.15,0)},true).x()==-.10,"near reverse speed");
+  check(follow(Point(-.10,0),Pose::Zero(),{Point::Zero(),Point(-.15,0)},true).x()==-.10,"near reverse speed");
   check(!collision_free(.05,0,0,{Point(.49,0)}) && collision_free(.05,0,0,{Point(.51,0)}),"sweep");
   check(!collision_free(0,0,.1,{Point(.4,0)}) && !collision_free(0,NAN,0,{}),"rotation envelope");
 }

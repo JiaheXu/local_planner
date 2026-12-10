@@ -253,7 +253,7 @@ def test_bad_cpp_results_stop_and_clear_target(boundary,failure):
     state,result,commands=boundary
     if failure=='solver': result.success=False
     elif failure=='late': state.mpc_requests[1000000000]=((0.,0.,0.),9.,1,(0.,0.))
-    elif failure=='speed': result.command.linear.x=.11
+    elif failure=='speed': result.command.linear.x=.21
     elif failure=='nonfinite': result.command.linear.y=float('nan')
     elif failure=='deadline': result.solve_ms=41.
     elif failure=='frame': result.header.frame_id='wrong'
@@ -374,6 +374,34 @@ def test_solver_failure_waits_for_retry_without_losing_goal(boundary):
     state.mpc_result(result)
     assert state.session.goal == (1., 0.)
     assert commands[-1].linear.x == commands[-1].linear.y == 0.
+
+
+@pytest.mark.parametrize('recovered', [True, False])
+def test_route_numerical_failure_stops_then_retries_once(boundary, recovered):
+    state, result, commands = boundary
+    state.route_id = 'route'
+    state.retrying_route_solve = False
+    state.last_translation = (0., .18)
+    state.last_yaw_rate = .2
+    result.success = False
+    result.error = 'pose MPC numerical failure'
+    state.mpc_result(result)
+    assert commands[-1] == type(commands[-1])()
+    assert state.session.goal == (1.,0.) and state.retrying_route_solve
+    assert state.last_translation == (0.,0.) and state.last_yaw_rate == 0.
+    state.mpc_result(result)  # The failed epoch cannot cancel the fresh attempt.
+    assert state.route_id == 'route'
+    result.success = recovered
+    result.epoch = state.mpc_epoch
+    result.header.stamp.sec = 2
+    state.mpc_requests[2_000_000_000] = ((0.,0.,0.),10.05,state.mpc_epoch,(0.,0.))
+    state.mpc_result(result)
+    if recovered:
+        assert state.session.goal == (1.,0.) and not state.retrying_route_solve
+        assert state.mpc_drive((0.,0.,0.),10.05) == (.014,0.)
+    else:
+        assert state.session.goal is None and commands[-1] == type(commands[-1])()
+        assert 'route MPC failed' in state.session.reason
 
 
 @pytest.mark.parametrize('samples',[1,21])

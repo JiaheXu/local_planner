@@ -40,7 +40,10 @@ if [[ ${BASIC_CONTROL} == true ]]; then
   fi
   source "${AMENT_CURRENT_PREFIX}/share/local_planner_interfaces/local_setup.bash"
   unset AMENT_CURRENT_PREFIX
-  /usr/bin/python3 -c 'from local_planner_interfaces.action import NavigateLocalGoal'
+  if ! /usr/bin/python3 -c 'from local_planner_interfaces.action import FollowWaypointRoute, NavigateLocalGoal'; then
+    echo "Rebuild navigation actions: bash ${PACKAGE_ROOT}/scripts/build_navigation_interfaces.sh" >&2
+    exit 1
+  fi
 fi
 set -u
 export ROS_DOMAIN_ID=25 ROS_LOCALHOST_ONLY=0 RMW_IMPLEMENTATION=rmw_fastrtps_cpp

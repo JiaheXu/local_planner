@@ -73,7 +73,7 @@ def test_library_tracks_world_path_and_goal_yaw(boundary, case):
         assert cmd.linear.y == cmd.angular.z == 0.
 
 
-@pytest.mark.parametrize('distance,speed', [(1.,.20), (.20,.10), (.031,.10), (.029,0.)])
+@pytest.mark.parametrize('distance,speed', [(1.,.20), (.10001,.20), (.10,.10), (.031,.10), (.029,0.)])
 def test_library_speed_uses_goal_distance_and_preserves_yaw(boundary,distance,speed):
     from local_planner_node import LocalPlanner
     state, _, commands = boundary
@@ -86,7 +86,7 @@ def test_library_speed_uses_goal_distance_and_preserves_yaw(boundary,distance,sp
     cmd=commands[-1]
     magnitude=math.hypot(cmd.linear.x,cmd.linear.y)
     assert magnitude == pytest.approx(speed) and magnitude <= speed
-    assert cmd.angular.z == pytest.approx(.10)
+    assert cmd.angular.z == pytest.approx(.10 if distance <= .10 else .20)
 
 
 def test_all_filtered_returns_survive_projection_even_at_same_bearing():

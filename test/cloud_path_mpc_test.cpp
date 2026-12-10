@@ -5,6 +5,16 @@ using namespace local_planner;
 void require(bool b,const char* message) {if(!b)throw std::runtime_error(message);}
 int main() {
   CloudPoseMpc solver(.04,.30);
+  CloudPoseMpc route_solver(.04,.30,{},40);
+  const Point route_goal(-.04388015,.20753835);
+  const Points obstacle{{.15356012,.28288282}};
+  auto braking=route_solver.solve(route_goal,.737145,obstacle,{-.04094367,.15844834},
+                                  .194916,std::chrono::steady_clock::now(),true);
+  require(braking.success && braking.blocked && braking.velocity.isZero() && braking.yaw_rate==0.
+          && braking.error=="braking command exceeds obstacle clearance","infeasible first step stops all axes");
+  auto from_zero=route_solver.solve(route_goal,.737145,obstacle,Point::Zero(),0.,
+                                    std::chrono::steady_clock::now(),true);
+  require(from_zero.success && !from_zero.blocked,"same route can replan from a stopped command");
   CloudPoseMpc four_seconds(.04,.31,{},40);
   auto extended=four_seconds.solve({1.,0.},.3,{{.18,.4}},Point::Zero(),0.);
   require(extended.success && !extended.blocked && extended.poses.size()==41 && extended.solve_ms<=40.,
@@ -15,6 +25,10 @@ int main() {
   for(const auto& pose:late_obstacle.poses)
     require(pose.x()<=.27, "predicted positions respect the obstacle in the extended horizon");
   CloudPoseMpc unweighted(.04,.30,ObstacleCost{.30,0.});
+  auto safe_goal_in_soft_band=solver.solve({.05,0.},0.,{{.45,0.}},Point::Zero(),0.);
+  require(safe_goal_in_soft_band.success && !safe_goal_in_soft_band.blocked &&
+          safe_goal_in_soft_band.velocity.x()>0.,
+          "soft clearance cannot reverse the final approach to a reachable direct goal");
   for(double side : {-1.,1.}) {
     Points wall{{.06,side*.40}};
     auto weighted=solver.solve({.30,0.},0.,wall,Point::Zero(),0.);

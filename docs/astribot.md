@@ -5,9 +5,7 @@
 Build `bash scripts/build_navigation_interfaces.sh` on PC and Orin once, then use
 the usual desktop Start Astribot and manual Orin command:
 `bash ~/ros2_ws/src/local_planner/scripts/run_orin_dispatch.sh --avoid-obstacles --basic-control`.
-The pose MPC tracks the goal using the latest native front and back clouds. It adds the 0.30 m
-chassis radius and the 0.01 m radius of each supported LiDAR obstacle for a 0.31 m
-center-to-center clearance. If collision checks still block progress after the
+The pose MPC tracks the goal using the latest native front and back clouds. Its hard clearance is 0.30 m from the chassis center to each retained LiDAR point. If collision checks still block progress after the
 three-second XY and yaw stall check, the planner stops and returns action success with the remaining XY distance. Use the
 explicit `--ignore-lidar` alternative only for an obstacle-free diagnostic.
 See the README's point-cloud obstacle section for filtering, clearance,
@@ -62,7 +60,7 @@ the desktop session. Never run two `/cmd_vel` publishers.
 
 The Python coordinator emits one compact diagnostic line per second, and immediately
 on phase/owner/error transitions:
-`[local+planner]: {cmd_vel} [0.100,0.000,0.000], status{have a goal x:0.093 y:0.449 (map, m); drive; C++ MPC tracking}`.
+`[14-05:09]: cmd_vel:[0.1 0.0, 0.0] status: have a goal x:0.093 y:0.449 (map, m); drive; C++ MPC tracking`.
 The goal coordinates are the requested map position in metres. Replacing the
 target updates the line immediately, even if the phase and reason stay the same.
 Values are commanded `[vx, vy, wz]` in m/s, m/s and rad/s, not measured motion.
@@ -177,8 +175,12 @@ odometry and the selected cloud must each have been received locally within
 **2 seconds inclusive**, measured with the PC monotonic clock. Their header
 timestamps are not compared with each other or with the PC wall clock. Each
 stream has its own receipt age; odometry cannot refresh a missing LiDAR stream.
-Original stamps remain unchanged and must advance within each stream for replay
-checks. MPC request identities are independent of sensor stamps. Invalid frames/geometry and regressing
+Dual-LiDAR mode merges the latest accepted front and rear clouds on arrival.
+Livox clouds use the first point's acquisition time for per-sensor replay checks,
+so repeated, zero or regressing ROS headers do not reject new acquisitions.
+A repeated or older acquisition cannot refresh its sensor's 2 s receipt timeout.
+The clearance report keeps the original sensor headers and uses local ROS time
+for the fused revision. Clouds without a point timestamp use header ordering. MPC request identities are independent of sensor stamps. Invalid frames/geometry and regressing
 local monotonic time remain rejected. This receipt policy cannot detect sensor
 or network backlog that arrives as new callbacks; it is the requested temporary
 PC-testing policy, not a claim of capture-time alignment.
@@ -198,16 +200,17 @@ reports `sensor_freshness_policy: independent_receipt_age_2s` after restart.
 
 Normal Python MPC stays in `drive` while translating forward, backward or sideways
 and aligning the RViz goal yaw simultaneously. Both map-position error <=0.03 m
-and wrapped yaw error <=0.05 rad are required for completion. Translation speed
-is limited to min(0.1, 0.6 * distance_m) m/s, with zero inside 3 cm; yaw correction
-continues at up to 0.15 rad/s in joint pose MPC. Cached MPC velocities are rotated from their request
+and wrapped yaw error ≤2° are required for local arrival. The global planner advances intermediate
+waypoints when fresh chassis odometry is within 15 cm and 10°. Final and direct goals require local arrival.
+Translation and yaw are capped at 0.20 m/s and 0.20 rad/s beyond 10 cm,
+and 0.10 m/s and 0.10 rad/s within 10 cm. Translation stops within 3 cm. Cached MPC velocities are rotated from their request
 chassis frame into the current chassis frame. Inside the position tolerance,
 the coordinator switches to final yaw alignment. The bounded reverse-test
 mode retains its original heading and distance behavior.
 
 The Python library follower tracks its map-frame lookahead with body-frame
-forward and lateral velocity (0.20 m/s cruise, 0.10 m/s within 0.20 m) while turning toward the RViz
-goal yaw (up to 0.1 rad/s). Inside the 3 cm position tolerance it finishes
+forward and lateral velocity (0.20 m/s cruise, 0.10 m/s within 0.10 m) while turning toward the RViz
+goal yaw using the same distance bands. Inside the 3 cm position tolerance it finishes
 any remaining yaw in place. The Python MPC coordinator uses the same final
 rotation stage. The Orin dispatch launch reads the backend from the source
 YAML. With `planner_backend: library`, `twoWayDrive: true` allows signed
@@ -216,7 +219,7 @@ drives forward. Both modes finish at the requested map yaw. The native C++ coord
 turn toward the selected position.
 
 Maximum local-goal distance is 3 m. The staged backend turns command zero translation and at
-most 0.1 rad/s. Selecting a replacement goal resets predictions and pending
+most the angular limit for the current distance band. Selecting a replacement goal resets predictions and pending
 results; cancel stops every phase. Short local paths do not count as arrival.
 
 The C++ `src/localPlanner.cpp` selects the backend. MPC lives in
@@ -241,18 +244,13 @@ QP. Nearby returns contribute a proximity cost and the closest obstacle supplies
 a tangent constraint. The full rollout is checked against retained cloud points.
 Explicit reverse tests retain the XY solver with ADMM and proportional yaw.
 The native C++ coordinator retains staged yaw.
-Its speed bound is `|vx| + |vy| <= 0.1 m/s`; diagonal speed is therefore lower.
+Its speed bound is `|vx| + |vy| <= 0.2 m/s in the normal band`; diagonal speed is therefore lower.
 Component acceleration is at most 0.14 m/s². The owner independently applies its final velocity/acceleration limits.
 
-Joint pose mode uses a 0.15 rad/s angular ceiling and a 0.2 rad/s²
-optimizer angular acceleration bound. Both optimizer and dispatch reduce XY speed
-to `min(0.1, 0.6*distance_m)`. Angular speed is capped at
-`min(0.15, 0.045+0.105*min(distance_m/0.3,1), 1.2*abs(wrapped_yaw_error))` rad/s.
-This is a 50% increase in the angular speed envelope; translation and angular
-acceleration limits are unchanged. The Python dispatch limiter preserves its
-doubled envelope inside 3 cm, but never amplifies the solver command.
+Joint pose mode limits optimizer angular acceleration to 0.2 rad/s². The optimizer
+and dispatch use the speed bands above for distance to the current local target.
 Inside 3 cm, translation stops but orientation correction remains possible;
-inside 0.05 rad, rotation stops. Optimizer caps allow bounded braking from the
+within 2°, rotation stops. Optimizer caps allow bounded braking from the
 previous command. Dispatch enforces terminal caps immediately, and cancellation
 also bypasses the ramps. These final stops are intentionally not acceleration
 limited. The initial tuning is software-tested, not hardware-qualified.
@@ -366,13 +364,13 @@ Finite sensor returns with range ≥0.05 m are transformed to chassis coordinate
 Empty/all-invalid clouds are rejected. Retained obstacle heights are 0.03–1.8 m,
 radial distances 0.30–4 m; the inner radius removes nominal chassis self-returns.
 The library path lattice radius is fixed at 0.55 m. Joint XY/yaw MPC uses a
-direct goal objective with a local nearest-obstacle penalty and 0.31 m centre clearance, with every
+direct goal objective with a local nearest-obstacle penalty and 0.30 m centre clearance, with every
 retained point checked against entire rollout segments and held-Twist arcs.
 The legacy XY-only solver still uses up to 24 nearby separating half-plane
 constraints. A new cloud rechecks cached
-predictions. The actually dispatched MPC command is checked at 0.31 m through
+predictions. The actually dispatched MPC command is checked at 0.30 m through
 the owner's 0.2 s command lifetime, including after acceleration limiting.
-An additional 0.31 m / 2 s commanded-sweep check covers both backends and turns.
+An additional 0.30 m / 2 s commanded-sweep check covers both backends and turns.
 
 These are nominal chassis-only checks. Sensor blind spots, dropped returns, low
 obstacles, slopes/drop-offs, extended arms, sensor/pose error and braking distance

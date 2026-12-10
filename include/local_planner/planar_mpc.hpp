@@ -1,4 +1,5 @@
 #pragma once
+#include "local_planner/speed_limits.hpp"
 #include <Eigen/Dense>
 #include <algorithm>
 #include <chrono>
@@ -22,7 +23,7 @@ struct MpcResult {
 class PlanarMpc {
  public:
   static constexpr int horizon = 20, variables = 40;
-  static constexpr double dt = .1, speed = .1, clearance = .55, acceleration = .14;
+  static constexpr double dt = .1, speed = kNormalSpeed, clearance = .55, acceleration = .14;
   explicit PlanarMpc(double deadline_s=.04, int max_iterations=4000)
       : deadline_(deadline_s), max_iterations_(max_iterations) {
     B_ = Eigen::MatrixXd::Zero(variables, variables);
@@ -72,8 +73,9 @@ class PlanarMpc {
     for (int i=0; i<horizon; ++i) {
       target.segment<2>(2*i)=goal;
       A.block<4,2>(4*i,2*i)=signs;
+      const double braking=(previous.cwiseAbs().array()-acceleration*dt*(i+1)).max(0.).sum();
+      b.segment<4>(4*i).setConstant(std::max(speed_limit(goal.norm()),braking));
     }
-    b.head(80).setConstant(speed);
     A.middleRows(80,40)=D_; A.middleRows(120,40)=-D_;
     b.segment(80,40)=Eigen::VectorXd::Constant(variables,acceleration*dt)+d0;
     b.segment(120,40)=Eigen::VectorXd::Constant(variables,acceleration*dt)-d0;

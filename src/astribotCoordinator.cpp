@@ -221,15 +221,15 @@ class AstribotCoordinator : public rclcpp::Node {
       check(r.success,"C++ MPC failed: "+r.error);
       const auto& v=r.command.linear;const auto& w=r.command.angular;const Point velocity(v.x,v.y);
       check(r.header.frame_id==FRAME&&r.path.header==r.header&&finite({v.x,v.y,v.z,w.x,w.y,w.z,r.solve_ms})
-        &&v.z==0.&&w.x==0.&&w.y==0.&&w.z==0.&&std::abs(v.x)+std::abs(v.y)<=.100001
+        &&v.z==0.&&w.x==0.&&w.y==0.&&w.z==0.&&std::abs(v.x)+std::abs(v.y)<=local_planner::kNormalSpeed+1e-6
         &&r.solve_ms>=0.&&r.solve_ms<=40.&&r.path.poses.size()==(r.blocked?1u:21u)
         &&(!r.blocked||velocity.isZero(0.)),"invalid C++ MPC result");
       Path local;for(const auto& item:r.path.poses){const auto& p=item.pose.position;const auto& q=item.pose.orientation;
-        Point xy(p.x,p.y);check(xy.allFinite()&&xy.norm()<=.201,"invalid C++ MPC result");
+        Point xy(p.x,p.y);check(xy.allFinite()&&xy.norm()<=20*.1*local_planner::kNormalSpeed+.001,"invalid C++ MPC result");
         check(item.header==r.header&&p.z==0.&&q.x==0.&&q.y==0.&&q.z==0.&&q.w==1.,"invalid C++ MPC prediction pose");local.push_back(xy);}
       check(local.front().norm()<=1e-6,"invalid C++ MPC result");
       if(!r.blocked){Point previous=snap.previous;for(size_t i=1;i<local.size();++i){Point u=(local[i]-local[i-1])/.1;
-        check((i!=1||(u-velocity).lpNorm<Eigen::Infinity>()<=1e-6)&&u.lpNorm<1>()<=.100001
+        check((i!=1||(u-velocity).lpNorm<Eigen::Infinity>()<=1e-6)&&u.lpNorm<1>()<=local_planner::kNormalSpeed+1e-6
           &&(u-previous).lpNorm<Eigen::Infinity>()<=.014001,"C++ MPC command and prediction disagree");previous=u;}}
       mpc_velocity_=velocity;mpc_received_=snap.received;solve_ms_=r.solve_ms;mpc_last_stamp_=s;mpc_cloud_stamp_=-1;
       mpc_path_.clear();for(const auto& xy:local)mpc_path_.push_back(astribot::world_point(xy,snap.pose));
@@ -272,6 +272,8 @@ class AstribotCoordinator : public rclcpp::Node {
       else if(sequence_.phase=="drive"){
         if(backend_=="mpc"){
           v=bounded(mpc_drive(pose,t),t);
+          const double cap=local_planner::speed_limit((session_.goal-pose.head<2>()).norm());
+          if(v.lpNorm<1>()>cap)v*=cap/v.lpNorm<1>();
           if(!astribot::collision_free(v.x(),v.y(),0.,points_,.55,.2)){
             v.setZero();reset_mpc();session_.reason="blocked: dispatched MPC clearance";}
         }else if(!session_.valid(t)){check(t-started_<=.5,"local path stale/missing");}
