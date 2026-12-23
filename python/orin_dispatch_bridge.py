@@ -18,6 +18,7 @@ from std_srvs.srv import SetBool
 from planner_orin_bridge import PlannerBridge
 from planner_transport import REMOTE, CommandLease
 from auto_base_enable import AutoBaseEnable
+from callback_guard import ErrorReporter, spin_once as guarded_spin_once
 
 
 class DiagnosedLease(CommandLease):
@@ -76,9 +77,16 @@ class DispatchBridge:
             self.planner = {}
         self.planner_received = time.monotonic()
 
+    def callback_failed(self, reason):
+        stop = getattr(self.bridge, 'callback_failed', None)
+        if stop is not None:
+            stop(reason)
+
     def spin_once(self):
+        if getattr(self, 'guard', None) is None:
+            self.guard = ErrorReporter(self.output.get_logger(), 'Orin dispatch relay')
         for executor in self.executors:
-            executor.spin_once(timeout_sec=.002)
+            guarded_spin_once(lambda: executor.spin_once(timeout_sec=.002), self.guard, self.callback_failed)
         now = time.monotonic()
         # Only an idle, fresh dispatch coordinator can trigger re-enable. The
         # existing owner independently requires fresh zero commands and feedback.

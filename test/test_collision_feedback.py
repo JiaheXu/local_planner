@@ -22,6 +22,28 @@ def inputs():
     return {side:CollisionCloud(side,np.eye(4),reference) for side in ('front','rear')}
 
 
+@pytest.mark.parametrize('side,excluded', [('front', 2), ('rear', 0)])
+def test_chassis_aligned_sector_from_emitter_before_clustering(side, excluded):
+    mount = np.eye(4)
+    mount[:2, :2] = [[0., -1.], [1., 0.]]
+    mount[:3, 3] = [1.5, 1., .5]
+    sample = CollisionCloud(side, mount, None)
+    rays = np.array([[.25,.25], [-.25,.25], [-.25,-.25], [.25,-.25],
+                     [.25,0.], [-.25,0.], [0.,.25], [0.,-.25]])
+
+    def scan(rays):
+        payload = np.column_stack((rays @ mount[:2, :2], np.zeros(len(rays)))) + sample.lidar_origin
+        sample.store_scan(cloud(xyz=payload), 1, 1.)
+
+    scan(rays)
+    assert sample.origins['raw_index'].tolist() == [i for i in range(8) if i != excluded]
+    sample.neighbor_radius_m = .05
+    # Two neighbors straddle the sector boundary. Only one can support a cluster.
+    sign = -1 if side == 'front' else 1
+    scan(np.array([[sign*.25, -.01], [sign*.25, .01]]))
+    assert not len(sample.points)
+
+
 @pytest.mark.parametrize('age_ns',[500_000_001,1_500_000_000,2_000_000_000])
 def test_scan_up_to_two_seconds_old_is_valid_on_receive_and_reuse(age_ns):
     sample=inputs()['rear']

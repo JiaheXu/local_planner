@@ -105,8 +105,11 @@ class RemotePlanner(LocalPlanner):
 def main():
     rclpy.init()
     node = RemotePlanner()
+    from callback_guard import ErrorReporter, spin_once as guarded_spin_once
+    reporter = ErrorReporter(node.get_logger(), 'Orin dispatch planner')
     try:
-        rclpy.spin(node)
+        while rclpy.ok():
+            guarded_spin_once(lambda: rclpy.spin_once(node, timeout_sec=.1), reporter, node.callback_failed)
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
     finally:

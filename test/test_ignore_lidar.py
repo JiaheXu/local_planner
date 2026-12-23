@@ -60,6 +60,7 @@ def test_odometry_only_updates_observation_not_solver_cadence(monkeypatch):
     node = state()
     node.get_clock = lambda: NS(now=lambda: NS(nanoseconds=1_000_000_000, to_msg=lambda: Time(sec=1)))
     calls, cancelled = [], []
+    node.collision_recorder = NS(odom=None)
     node.mpc_request_type = MpcRequest
     node.mpc_epoch, node.last_translation, node.mpc_requests = 7, (0., 0.), OrderedDict()
     node.mpc_requests_pub = NS(publish=calls.append)

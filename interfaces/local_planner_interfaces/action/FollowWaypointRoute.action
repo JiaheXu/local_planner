@@ -1,0 +1,14 @@
+# Ordered planar map poses. The ROS action goal UUID identifies this route.
+geometry_msgs/PoseStamped[] poses
+# Zero-based index of the selected destination.
+uint32 target_index
+---
+bool success
+string message
+---
+string state
+uint32 segment_index
+int8 direction
+float64 distance_remaining
+float64 yaw_error
+geometry_msgs/PoseStamped lookahead

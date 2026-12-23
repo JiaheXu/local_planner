@@ -316,7 +316,7 @@ def main():
         drive(.5)
         goal()
         state['move'] = True
-        drive(7., until=lambda: adapter.session.reason == 'goal pose reached within 0.03 m and 0.05 rad')
+        drive(7., until=lambda: adapter.session.reason.startswith('goal pose reached within '))
         state['move'] = False
         assert adapter.session.goal is None and .17 <= state['x'] <= .205, (state, adapter.session.reason)
         drive(.15)  # Deliver the zero command published by the arrival callback to the subscriber.
@@ -344,11 +344,11 @@ def main():
         # Rotation must not expire merely because no library path has been requested.
         state['move'] = True
         phase_commands.clear()
-        drive(10., until=lambda: adapter.session.reason == 'goal pose reached within 0.03 m and 0.05 rad')
+        drive(10., until=lambda: adapter.session.reason.startswith('goal pose reached within '))
         state['move'] = False
         assert adapter.session.goal is None, (state, adapter.session.reason)
         drive(.15)
-        assert abs(state['yaw'] - .2) <= .05
+        assert abs(state['yaw'] - .2) <= math.radians(2)
         assert any(phase == 'drive' and vx > 0. for phase, vx, _ in phase_commands)
         for phase in (('rotate_to_yaw',) if backend == 'mpc' else ('rotate_to_goal', 'rotate_to_yaw')):
             values = [(vx, wz) for p, vx, wz in phase_commands if p == phase]
@@ -372,7 +372,7 @@ def main():
             drive(.5)
             assert any(v < -.001 for v in lateral[before_drift:]), (lateral[-5:], adapter.session.reason)
             state['move'] = True
-            drive(7., until=lambda: adapter.session.reason == 'goal pose reached within 0.03 m and 0.05 rad')
+            drive(7., until=lambda: adapter.session.reason.startswith('goal pose reached within '))
             state['move'] = False
             assert adapter.session.goal is None, adapter.session.reason
             cancel_pub.publish(Empty())

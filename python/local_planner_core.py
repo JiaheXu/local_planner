@@ -4,12 +4,18 @@ from pathlib import Path
 
 import numpy as np
 from scipy.spatial import cKDTree
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
 import yaml
+from speed_limits import speed_limit, yaw_speed_limit
 
 from ament_index_python.packages import get_package_share_directory
 
 FRAME = 'astribot_viz_chassis'
 CLOUD_MPC_CLEARANCE_M = 0.30
+OBSTACLE_MIN_Z_M = 0.20
+OBSTACLE_MAX_Z_M = 1.80
+DEFAULT_LIDAR_MAX_ELEVATION_DEG = 60.0
 
 
 def front_mount():
@@ -37,6 +43,14 @@ def rear_cloud_mount():
     return front_mount()
 
 
+def rear_lidar_origin():
+    path = Path(get_package_share_directory('local_planner')) / 'config/astribot_geometry.yaml'
+    origin = np.asarray(yaml.safe_load(path.read_text())['rear_lidar_origin_in_cloud_m'], float)
+    if origin.shape != (3,) or not np.isfinite(origin).all():
+        raise ValueError('Expected finite rear LiDAR origin in front-LiDAR coordinates')
+    return origin
+
+
 def cloud_xyz(cloud):
     """Read explicit XYZ float32 fields, including organized rows and byte order."""
     if (not 0 < cloud.width * cloud.height <= 500000 or cloud.point_step < 12
@@ -57,27 +71,70 @@ def cloud_xyz(cloud):
     return np.column_stack(columns)
 
 
-def obstacle_points(xyz, mount, *, neighbor_radius_m=0.):
+def cluster_mask(points, radius, minimum):
+    """Retain whole 3D radius-connected components with at least minimum returns."""
+    if len(points) < minimum:
+        return np.zeros(len(points), dtype=bool)
+    tree = cKDTree(points)
+    bound = np.nextafter(radius, np.inf)
+    if minimum == 2:
+        distances, _ = tree.query(points, k=[2], distance_upper_bound=bound)
+        return distances[:, 0] <= radius
+    distances, neighbors = tree.query(points, k=minimum, distance_upper_bound=bound)
+    # At dense points, these nearest neighbors already prove adequate cluster size.
+    # Sparse points keep every edge, preserving chains and their endpoints.
+    row, slot = np.nonzero(distances <= radius)
+    graph = csr_matrix((np.ones(len(row), dtype=bool), (row, neighbors[row, slot])),
+                       shape=(len(points), len(points)))
+    _, labels = connected_components(graph, directed=False)
+    return np.bincount(labels)[labels] >= minimum
+
+
+def filter_obstacle_scan(xyz, mount, *, neighbor_radius_m=0., cluster_min_points=2,
+                         filter_steep_returns=False, lidar_origin=(0., 0., 0.),
+                         max_elevation_deg=DEFAULT_LIDAR_MAX_ELEVATION_DEG, self_mask=None, capture_ns=None,
+                         return_indices=False, sensor=None):
     xyz = np.asarray(xyz)
     if xyz.ndim != 2 or xyz.shape[1] != 3 or not len(xyz):
         raise ValueError('empty/invalid cloud')
-    xyz = xyz[np.isfinite(xyz).all(axis=1)]
     # Livox invalid returns may be finite zeros, not NaNs. They are not free-space evidence.
-    xyz = xyz[np.linalg.norm(xyz, axis=1) >= .05]
+    valid = np.isfinite(xyz).all(axis=1) & (np.linalg.norm(xyz, axis=1) >= .05)
+    xyz = xyz[valid]
     if not len(xyz):
         raise ValueError('cloud contains no usable sensor returns')
     base = xyz @ mount[:3, :3].T + mount[:3, 3]
     distance = np.hypot(base[:, 0], base[:, 1])
-    # Nominal chassis-only self filter. Extended arms require separate qualification.
-    keep = (base[:, 2] >= .03) & (base[:, 2] <= 1.8) & (distance >= .30) & (distance <= 4.)
-    candidates = base[keep]
-    if neighbor_radius_m > 0 and len(candidates):
-        # The nearest match is the return itself. Query only the second match
-        # to bound memory even when many returns occupy the same neighborhood.
-        distances, _ = cKDTree(candidates).query(
-            candidates, k=[2], distance_upper_bound=np.nextafter(neighbor_radius_m, np.inf))
-        candidates = candidates[distances[:, 0] <= neighbor_radius_m]
-    return candidates[:, :2]
+    keep = ((base[:, 2] >= OBSTACLE_MIN_Z_M) & (base[:, 2] <= OBSTACLE_MAX_Z_M)
+            & (distance >= .40) & (distance <= 4.))
+    if sensor is not None:
+        emitter = mount[:3, :3] @ lidar_origin + mount[:3, 3]
+        dx, dy = (base[:, :2] - emitter[:2]).T
+        # Keep axis rays despite float32 cloud rounding (sub-micrometre at 4 m).
+        tol = 5e-7
+        if sensor == 'front':
+            keep &= (dx >= -tol) | (dy >= -tol)
+        elif sensor == 'rear':
+            keep &= (dx <= tol) | (dy <= tol)
+        else:
+            raise ValueError(f'Unknown collision LiDAR: {sensor}')
+    if filter_steep_returns:
+        # The nominal rear mount differs by yaw and translation. Yaw preserves XY range.
+        ray = xyz - lidar_origin
+        slope = math.tan(math.radians(max_elevation_deg))
+        keep &= np.abs(ray[:, 2]) <= slope * np.hypot(ray[:, 0], ray[:, 1])
+    if neighbor_radius_m > 0 and keep.any():
+        keep[keep] = cluster_mask(base[keep], neighbor_radius_m, cluster_min_points)
+    # Remove only mesh matches. A nearby shelf return keeps its original cluster support.
+    if self_mask is not None and keep.any():
+        keep[keep] = ~self_mask(base[keep], capture_ns)
+    if return_indices:
+        return base, distance, keep, np.flatnonzero(valid)[keep]
+    return base, distance, keep
+
+
+def obstacle_points(xyz, mount, **filters):
+    base, _, keep = filter_obstacle_scan(xyz, mount, **filters)
+    return base[keep, :2]
 
 
 def relative_goal(goal, pose):
@@ -102,19 +159,17 @@ def library_lookahead(pose, path):
     return relative_goal(target, pose)
 
 
-def library_speed(distance):
-    return 0.10 if distance <= 0.20 else 0.20
-
-
-def follow(goal, pose, path):
-    if math.dist(goal, pose[:2]) <= .03:
+def follow(goal, pose, path, tolerance=.03):
+    if math.dist(goal, pose[:2]) <= tolerance:
         return 0., 0., True
     if len(path) < 2 or not np.isfinite(path).all():
         return 0., 0., False
     local = library_lookahead(pose, path)
     angle = math.atan2(local[1], local[0])
-    yaw = max(-.1, min(.1, angle))
-    speed = library_speed(math.dist(goal, pose[:2])) if abs(angle) <= .35 and np.any(local) else 0.
+    cap = speed_limit(math.dist(goal, pose[:2]))
+    angular_cap = yaw_speed_limit(angle)
+    yaw = max(-angular_cap, min(angular_cap, angle))
+    speed = cap if abs(angle) <= .35 and np.any(local) else 0.
     return speed, yaw, False
 
 
@@ -184,7 +239,7 @@ def projected_obstacle_cloud(points, header):
 
 
 def limit_goal_velocity(velocity, pose, goal, tolerance=.03):
-    """Cap final XY speed at 0.6/s times distance (m), zero inside tolerance."""
+    """Apply the current XY speed band and stop inside arrival tolerance."""
     if (len(velocity) != 2 or len(pose) != 3 or len(goal) != 2
             or not all(math.isfinite(v) for v in (*velocity, *pose, *goal, tolerance))
             or tolerance <= 0.):
@@ -194,14 +249,14 @@ def limit_goal_velocity(velocity, pose, goal, tolerance=.03):
     if distance <= tolerance or speed == 0.:
         return (0., 0.)
     # Preserve direction and the optimizer's L1 speed envelope after rotation.
-    scale = min(1., min(.1, .6*distance)/speed, .1/sum(map(abs, velocity)))
+    scale = min(1., speed_limit(distance)/sum(map(abs, velocity)))
     return tuple(float(v)*scale for v in velocity)
 
 
 class GoalSequence:
     """Translate to the goal, optionally face it first, then align map-frame yaw."""
     POSITION_TOLERANCE = .03
-    YAW_TOLERANCE = .05
+    YAW_TOLERANCE = math.radians(2)
 
     def __init__(self):
         self.cancel()
@@ -227,12 +282,14 @@ class GoalSequence:
         if len(pose) != 3 or not all(math.isfinite(v) for v in pose):
             raise ValueError('invalid navigation pose')
         dx, dy = self.goal[0] - pose[0], self.goal[1] - pose[1]
-        near = math.hypot(dx, dy) <= self.POSITION_TOLERANCE
+        distance = math.hypot(dx, dy)
+        near = distance <= self.POSITION_TOLERANCE
         if self.concurrent_yaw:
             error = math.atan2(math.sin(self.target_yaw-pose[2]), math.cos(self.target_yaw-pose[2]))
+            cap = yaw_speed_limit(error)
             aligned = abs(error) <= self.YAW_TOLERANCE
             self.phase = 'done' if near and aligned else 'drive'
-            return self.phase, 0. if aligned else max(-.1, min(.1, error)), near and aligned
+            return self.phase, 0. if aligned else max(-cap, min(cap, error)), near and aligned
         if self.phase == 'rotate_to_yaw' and not near:
             self.phase = 'rotate_to_goal' if self.face_goal else 'drive'
             return self.phase, 0., False
@@ -245,11 +302,15 @@ class GoalSequence:
         if abs(error) <= self.YAW_TOLERANCE:
             self.phase = 'done' if near else 'drive'
             return self.phase, 0., near
-        return self.phase, max(-.1, min(.1, error)), False
+        cap = yaw_speed_limit(error)
+        return self.phase, max(-cap, min(cap, error)), False
 
 
 class PathSession:
-    def __init__(self):
+    def __init__(self, blocked_window=3., blocked_position_change=.20, blocked_yaw_change=.20):
+        self.blocked_window = blocked_window
+        self.blocked_position_change = blocked_position_change
+        self.blocked_yaw_change = blocked_yaw_change
         self.goal = None
         self.path = np.empty((0, 2))
         self.epoch = 0
@@ -281,21 +342,22 @@ class PathSession:
         return self.goal is not None and 0 <= now - self.received <= .3
 
     def stalled_at_obstacle(self, pose, received, max_sample_gap):
-        """Complete only on a blocked observation after three seconds of bounded pose variation."""
+        """Abort only after continuous blocked observations with bounded motion."""
         samples = self.blocked_samples
-        blocked = self.reason.startswith('blocked:')
+        if not self.reason.startswith('blocked:'):
+            samples.clear()
+            return False
         if samples:
             elapsed = received - samples[-1][0]
             if elapsed == 0:
                 return False
             if not 0 < elapsed <= max_sample_gap or any(
-                    math.dist(pose[:2], old[:2]) >= .20 or
-                    abs(math.remainder(pose[2] - old[2], 2 * math.pi)) >= .20
+                    math.dist(pose[:2], old[:2]) >= self.blocked_position_change or
+                    abs(math.remainder(pose[2] - old[2], 2 * math.pi)) >= self.blocked_yaw_change
                     for _, old in samples):
                 samples.clear()
-        if blocked or samples:
-            samples.append((received, tuple(pose)))
-            if received - samples[0][0] >= 3.0:
-                samples.clear()
-                return blocked
+        samples.append((received, tuple(pose)))
+        if received - samples[0][0] >= self.blocked_window:
+            samples.clear()
+            return True
         return False

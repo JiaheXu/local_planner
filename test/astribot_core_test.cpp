@@ -77,7 +77,7 @@ sensor_msgs::msg::PointCloud2 make_cloud(bool big) {
     field.name=std::string(1,"xyz"[col]); field.count=1; field.datatype=7; field.offset=4+4*col;
     cloud.fields.push_back(field);
     for (int row=0;row<2;++row) {
-      float value=col==0 ? 1.f+row : (col==1 ? 0.f : .1f);
+      float value=col==0 ? 1.f+row : (col==1 ? 0.f : .2f);
       uint32_t bits;
       std::memcpy(&bits,&value,4);
       for (int b=0;b<4;++b)
@@ -91,6 +91,13 @@ void cloud_contract() {
     auto cloud=make_cloud(big);
     auto points=obstacles(cloud,Mount::Identity());
     check(points.size()==2 && points[0]==Point(1,0) && points[1]==Point(2,0),"cloud stride/endian");
+    auto shifted = Mount::Identity();
+    shifted.translation().z() = -.001;
+    check(obstacles(cloud,shifted).empty(),"return below 20 cm retained");
+    shifted.translation().z() = 1.8 - static_cast<double>(.2f);
+    check(obstacles(cloud,shifted).size()==2,"return at 1.80 m excluded");
+    shifted.translation().z() += .001;
+    check(obstacles(cloud,shifted).empty(),"return above 1.80 m retained");
     Navigation nav;
     for(int ms=0;ms<=200;ms+=50)
       nav.receive(odometry(2500000000LL+ms*1000000LL),ms/1000.,0);
@@ -118,10 +125,10 @@ void cloud_contract() {
 void motion() {
   GoalSequence seq;
   seq.begin(Point(0,1),0.);
-  check(seq.update(Pose::Zero()).first==.1 && seq.phase=="rotate_to_goal","initial turn");
+  check(seq.update(Pose::Zero()).first==.2 && seq.phase=="rotate_to_goal","initial turn");
   seq.update(Pose(0,0,M_PI_2));
   check(seq.phase=="drive","drive transition");
-  check(seq.update(Pose(0,1,M_PI_2)).first==-.1 && seq.phase=="rotate_to_yaw","final turn");
+  check(seq.update(Pose(0,1,M_PI_2)).first==-.2 && seq.phase=="rotate_to_yaw","final turn");
   seq.update(Pose(0,.9,0));
   check(seq.phase=="rotate_to_goal","position drift");
   check(seq.update(Pose(0,.98,.04)).second,"arrival tolerance");
@@ -139,8 +146,8 @@ void motion() {
   Pose pose(2,2,M_PI_2);
   auto xy=world_point(Point(1,0),pose);
   check(relative_goal(xy,pose).isApprox(Point(1,0)),"world path anchor");
-  check(follow(xy,pose,{pose.head<2>(),xy}).isApprox(Point(.20,0),1e-8),"follow transformed path");
-  check(follow(Point(-.20,0),Pose::Zero(),{Point::Zero(),Point(-.15,0)},true).x()==-.10,"near reverse speed");
+  check(follow(xy,pose,{pose.head<2>(),xy}).isApprox(Point(.15,0),1e-8),"follow transformed path");
+  check(follow(Point(-.10,0),Pose::Zero(),{Point::Zero(),Point(-.15,0)},true).x()==-.10,"near reverse speed");
   check(!collision_free(.05,0,0,{Point(.49,0)}) && collision_free(.05,0,0,{Point(.51,0)}),"sweep");
   check(!collision_free(0,0,.1,{Point(.4,0)}) && !collision_free(0,NAN,0,{}),"rotation envelope");
 }

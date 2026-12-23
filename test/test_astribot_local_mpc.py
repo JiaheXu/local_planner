@@ -124,6 +124,34 @@ def test_pose_request_carries_shortest_yaw_and_previous_angular_command(boundary
     assert state.mpc_requests[2_000_000_000][3]==(0.,0.,.03)
 
 
+@pytest.mark.parametrize('embedded', [False, True])
+def test_mpc_filters_reprojected_cloud_before_submission(boundary, embedded):
+    from builtin_interfaces.msg import Time
+    from local_planner.msg import MpcRequest
+    from local_planner_node import LocalPlanner
+
+    state, _, _ = boundary
+    state.mpc_request_stamp = 0
+    state.mpc_request_type = MpcRequest
+    state.get_clock = lambda: SimpleNamespace(now=lambda: SimpleNamespace(nanoseconds=2, to_msg=Time))
+    state.points = np.array([[.2, 0.], [0., -4.], [4.005, 0.], [3., 3.]])
+    sent = []
+    if embedded:
+        state.embedded_solver = SimpleNamespace(submit=lambda req, pts: sent.append(pts) is None)
+    else:
+        state.mpc_requests_pub = SimpleNamespace(publish=lambda req: sent.append(
+            [(p.x, p.y) for p in req.obstacles]))
+    LocalPlanner.send_mpc_request(state, (0., 0., 0.), 10.)
+    np.testing.assert_array_equal(sent[0], [[.2, 0.], [0., -4.]])
+    np.testing.assert_array_equal(state.mpc_requests[2][4], sent[0])
+    assert len(state.points) == 4
+    for invalid in (np.nan, np.inf):
+        state.points = np.array([[invalid, 0.]])
+        with pytest.raises(ValueError, match='invalid cloud obstacle point'):
+            LocalPlanner.send_mpc_request(state, (0., 0., 0.), 11.)
+    assert len(sent) == 1
+
+
 @pytest.mark.parametrize('pose,deadline', [((0.,0.,0.),10.), ((-.121,0.,0.),25.),
     ((.011,0.,0.),25.), ((0.,.021,0.),25.), ((0.,0.,.101),25.)])
 def test_reverse_test_bounds_cancel_before_command(boundary, pose, deadline):
@@ -167,8 +195,8 @@ def test_configured_front_obstacle_checks_command_sweep(boundary, turning):
     state.collision_checks_enabled = parameters['python_collision_checks_enabled']
     state.selected_lidar = parameters['collision_lidar']
     mount = front_mount()
-    # A real FLOAT32 sensor return representing an obstacle 0.35 m ahead.
-    sensor = ((np.array([[.35, 0., .2]]) - mount[:3, 3]) @ mount[:3, :3]).astype('<f4')
+    # A real FLOAT32 sensor return just outside the 0.40 m exclusion radius.
+    sensor = ((np.array([[.41, 0., .2]]) - mount[:3, 3]) @ mount[:3, :3]).astype('<f4')
     cloud = PointCloud2()
     cloud.header.frame_id = 'livox_frame'
     cloud.header.stamp.sec = 1
@@ -253,7 +281,7 @@ def test_bad_cpp_results_stop_and_clear_target(boundary,failure):
     state,result,commands=boundary
     if failure=='solver': result.success=False
     elif failure=='late': state.mpc_requests[1000000000]=((0.,0.,0.),9.,1,(0.,0.))
-    elif failure=='speed': result.command.linear.x=.11
+    elif failure=='speed': result.command.linear.x=.16
     elif failure=='nonfinite': result.command.linear.y=float('nan')
     elif failure=='deadline': result.solve_ms=41.
     elif failure=='frame': result.header.frame_id='wrong'
@@ -374,6 +402,71 @@ def test_solver_failure_waits_for_retry_without_losing_goal(boundary):
     state.mpc_result(result)
     assert state.session.goal == (1., 0.)
     assert commands[-1].linear.x == commands[-1].linear.y == 0.
+
+
+@pytest.mark.parametrize('error', ['pose MPC did not converge', 'pose MPC numerical failure',
+                                   'pose MPC deadline exceeded', 'cloud pose MPC deadline exceeded'])
+def test_route_solver_fallback_checks_entire_line_each_tick(boundary, error):
+    import local_planner_node as module
+    state, result, commands = boundary
+    # Geometry logged on the waypoint 11 approach, expressed in the chassis frame.
+    target = (-.334, -.196)
+    state.session.begin(target, 1)
+    state.sequence.begin(target, -1.60, concurrent_yaw=True)
+    state.route_id, state.ignore_lidar = 'test route', False
+    state.mpc_requests[1000000000] = ((0.,0.,0.), 10., 1, (0.,0.,0.))
+    result.success, result.error = False, error
+    published = []
+    state.paths = SimpleNamespace(publish=published.append)
+    state.mpc_result(result)
+    assert [(p.pose.position.x, p.pose.position.y) for p in published[-1].poses] == [(0.,0.), target]
+    module.LocalPlanner.tick(state)
+    cmd = commands[-1]
+    assert cmd.linear.x < 0 and cmd.linear.y / cmd.linear.x == pytest.approx(target[1]/target[0])
+    assert cmd.angular.z == 0 and state.session.goal == target
+    assert 'straight line' in state.session.reason
+    state.points = np.array([target])  # Obstacle at destination beyond current footprint.
+    module.LocalPlanner.tick(state)
+    assert commands[-1] == type(cmd)()
+    assert state.session.reason.startswith('blocked:')
+    state.cancel()
+    assert state.route_fallback_reason is None and state.session.goal is None
+
+
+def test_valid_mpc_reply_replaces_route_fallback(boundary):
+    state, result, _ = boundary
+    state.route_fallback_reason = 'pose MPC did not converge'
+    state.mpc_result(result)
+    assert state.route_fallback_reason is None
+    assert state.mpc_drive((0.,0.,0.), 10.05) == (.014,0.)
+
+
+@pytest.mark.parametrize('recovered', [True, False])
+def test_route_numerical_failure_stops_then_retries_once(boundary, recovered):
+    state, result, commands = boundary
+    state.route_id = 'route'
+    state.retrying_route_solve = False
+    state.last_translation = (0., .18)
+    state.last_yaw_rate = .2
+    result.success = False
+    result.error = 'pose MPC numerical failure'
+    state.mpc_result(result)
+    assert commands[-1] == type(commands[-1])()
+    assert state.session.goal == (1.,0.) and state.retrying_route_solve
+    assert state.last_translation == (0.,0.) and state.last_yaw_rate == 0.
+    state.mpc_result(result)  # The failed epoch cannot cancel the fresh attempt.
+    assert state.route_id == 'route'
+    result.success = recovered
+    result.epoch = state.mpc_epoch
+    result.header.stamp.sec = 2
+    state.mpc_requests[2_000_000_000] = ((0.,0.,0.),10.05,state.mpc_epoch,(0.,0.))
+    state.mpc_result(result)
+    if recovered:
+        assert state.session.goal == (1.,0.) and not state.retrying_route_solve
+        assert state.mpc_drive((0.,0.,0.),10.05) == (.014,0.)
+    else:
+        assert state.session.goal is None and commands[-1] == type(commands[-1])()
+        assert 'route MPC failed' in state.session.reason
 
 
 @pytest.mark.parametrize('samples',[1,21])

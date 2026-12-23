@@ -7,6 +7,136 @@ import pytest
 from test_astribot_local_mpc import boundary
 
 
+def test_historical_hit_writes_original_beam_and_feedback_after_base_moves(tmp_path):
+    import logging
+    import struct
+    from collision_recording import CollisionRecorder
+    from receipt_feedback import CollisionCloud, ObstacleHistory
+    from sensor_msgs.msg import JointState
+    from test_collision_feedback import cloud
+
+    recorder = CollisionRecorder(tmp_path, logging.getLogger(__name__))
+    recorder.lidar_offset_ns = 37_000_000_000
+    first = 40_000_000_000
+    mount = np.eye(4)
+    mount[:3, 3] = [.1, .625, .1]
+    front, rear = [CollisionCloud(side, mount, None) for side in ('front', 'rear')]
+    history = ObstacleHistory(front, rear, 10., .03)
+    joints = JointState(name=['elbow'], position=[.7])
+    joints.header.stamp.sec = 3
+    recorder.joints, recorder.joints_received = joints, 1.
+    recorder.gripper = dict(closure_percent=24., active=True, stamp_monotonic_ns=10**9, stamp_utc_ns=3*10**9)
+    def observe(scan, now, xyz, pose, stamp):
+        # Padded organized row, big endian and independent per-return capture times.
+        msg = cloud(stamp=5, xyz=xyz)
+        msg.is_bigendian = True
+        msg.height, msg.width = 2, len(xyz)//2
+        msg.point_step, msg.row_step = 20, 20*msg.width+4
+        msg.fields.append(NS(name='timestamp', offset=12, datatype=8, count=1))
+        msg.data = b''.join(b''.join(struct.pack('>fffd', *xyz[i], stamp+i*1_000_000)
+            for i in range(start,start+msg.width))+bytes(4) for start in range(0,len(xyz),msg.width))
+        assert scan.receive(msg, now=now, fusion=True)
+        scan.scan_context.update(recorder.scan_feedback(now), pose=pose)
+        history.observe(scan, now, pose)
+
+    start = (2., 1., math.pi/2)
+    observe(rear, 1., [[math.nan,0.,0.], [0.,0.,0.], [.42,-.625,.65], [.42,-.625,.95]], start, first)
+    recorder.gripper = dict(closure_percent=92., active=False, stamp_monotonic_ns=2*10**9, stamp_utc_ns=4*10**9)
+    recorder.joints = JointState(name=['elbow'], position=[1.4])
+    pose = (2., 1.25, math.pi/2)
+    for scan in (front,rear):
+        observe(scan, 2., [[1.5,-.625,.4]]*4, pose, first+10**9)
+    history.update_view(2., pose)
+    idx = int(np.argmin(np.linalg.norm(history.points,axis=1)))
+    assert history.hit_source(idx) == 'historical'
+    np.testing.assert_allclose(history.points[idx], [.27, 0.], atol=1e-6)
+    node = NS(collision_inputs={'both': history}, selected_lidar='both', backend='mpc', dispatch=False,
+              sequence=NS(phase='drive', target_yaw=0.), nav=NS(pose=pose, stamp=1), session=NS(goal=(2.,1.5)),
+              chassis_clearance_m=.3, last_translation=(0.,0.), last_yaw_rate=0., owner_status={})
+    recorder.record(node, 'blocked', pose, history.points, [], hit=dict(source='historical',point_index=idx))
+    recorder.close()
+    origin = json.loads(next(tmp_path.glob('*/state.json')).read_text())['hit']['origin']
+    assert (origin['sensor'], origin['raw_point_index'], origin['livox_point_ns']) == ('rear',2,first+2_000_000)
+    assert origin['point_utc_ns'] == 3_002_000_000 and origin['scan_header_ns'] == 5
+    assert origin['scan_first_point_ns'] == first
+    np.testing.assert_allclose(origin['xyz_payload_m'], [.42,-.625,.65])
+    np.testing.assert_allclose(origin['xyz_chassis_at_scan_m'], [.52,0.,.75])
+    assert origin['chassis_pose_map_at_scan_receipt'] == list(start)
+    assert origin['left_gripper']['closure_percent'] == 24. and origin['left_gripper']['active']
+    assert origin['left_gripper']['time_matched'] and origin['left_gripper']['minus_point_ms'] == -2.
+    assert origin['joint_state']['positions_rad'] == [.7]
+    assert recorder.scan_feedback(5.) == dict(gripper=None,joints=None)
+    assert recorder.hit_origin(history.origin_row(0))['left_gripper']['closure_percent'] == 92.
+    history.update_view(12., pose)
+    assert len(history.points) == 0 and len(history.saved_origins) == 0
+
+
+def test_collision_bundle_records_one_scene_per_episode(boundary, tmp_path):
+    import logging
+    from nav_msgs.msg import Odometry
+    from sensor_msgs.msg import JointState
+    from rclpy.serialization import deserialize_message
+    from std_msgs.msg import Header
+    from local_planner_node import LocalPlanner
+    from local_planner_core import projected_obstacle_cloud
+    from collision_recording import CollisionRecorder
+
+    state, _, commands = boundary
+    recorder = state.collision_recorder = CollisionRecorder(tmp_path, logging.getLogger(__name__))
+    recorder.odom = Odometry()
+    recorder.receive_joints(JointState(name=['left_elbow'], position=[.75]))
+    state.nav.pose = (.5, .1, .25)
+    state.last_yaw_rate = 0.
+    state.ready = lambda now: state.nav.pose
+    state.mpc_path = np.array([[.5,.1],[.6,.1]])
+    state.points = np.array([[.24,.03]])
+    raw = projected_obstacle_cloud(state.points, Header())
+    state.collision_inputs['front'] = NS(last_message=raw, stamp=1, received=10.,
+        mount=np.eye(4), lidar_origin=(0.,0.,0.), max_elevation_deg=60.,
+        error=None, problem=lambda *_: None)
+    for _ in range(2):
+        LocalPlanner.tick(state)
+    state.points = np.array([[2., 0.]])
+    state.mpc_received = 10.05
+    state.mpc_cloud_stamp = state.cloud_stamp = 1
+    state.session.reason = 'C++ MPC tracking'
+    LocalPlanner.tick(state)
+    state.points = np.array([[.27,.02]])
+    LocalPlanner.tick(state)
+    recorder.close()
+    assert commands[-1].linear.x == 0.
+    events = list(tmp_path.iterdir())
+    assert len(events) == 2 and all(not p.name.startswith('.') for p in events)
+    positions = []
+    for event in events:
+        with np.load(event/'scene.npz', allow_pickle=False) as scene:
+            positions.append(scene['obstacles_xy_chassis'][0,0])
+            np.testing.assert_allclose(scene['front_xyz_payload'], [[.24,.03,0.]], atol=1e-6)
+        meta = json.loads((event/'state.json').read_text())
+        assert meta['current_chassis_pose_map'] == [.5,.1,.25] and meta['hit']['point_index'] == 0
+        assert meta['goal_xy_map'] == [1.,0.] and meta['clearance_m'] == .30
+        assert deserialize_message((event/'joint_states.cdr').read_bytes(), JointState).name == ['left_elbow']
+        assert deserialize_message((event/'odometry.cdr').read_bytes(), Odometry) == recorder.odom
+    assert sorted(positions) == [.24, .27]
+
+
+def test_mpc_collision_capture_uses_the_cloud_from_the_blocked_request(boundary):
+    from unittest.mock import Mock
+    from geometry_msgs.msg import Twist
+    state, result, _ = boundary
+    recorder = state.collision_recorder = Mock()
+    request_cloud = np.array([[.29, 0.]])
+    state.mpc_requests[1000000000] += (request_cloud,)
+    state.points = np.array([[.85, 0.]])
+    result.blocked, result.error = True, 'current footprint occupied'
+    result.command = Twist()
+    result.path.poses = result.path.poses[:1]
+    state.mpc_result(result)
+    recorder.record.assert_called_once()
+    assert recorder.record.call_args.args[3] is request_cloud
+    assert recorder.record.call_args.kwargs['request_stamp'] == 1000000000
+
+
 def test_swept_hit_reports_original_point_and_segment_distance():
     from local_planner_core import collision_free
     cloud = np.array([[3., 3.], [.43, .02], [.42, 0.]])
@@ -73,7 +203,7 @@ def test_library_tracks_world_path_and_goal_yaw(boundary, case):
         assert cmd.linear.y == cmd.angular.z == 0.
 
 
-@pytest.mark.parametrize('distance,speed', [(1.,.20), (.20,.10), (.031,.10), (.029,0.)])
+@pytest.mark.parametrize('distance,speed', [(1.,.15), (.10001,.15), (.10,.10), (.031,.10), (.029,0.)])
 def test_library_speed_uses_goal_distance_and_preserves_yaw(boundary,distance,speed):
     from local_planner_node import LocalPlanner
     state, _, commands = boundary
@@ -81,17 +211,17 @@ def test_library_speed_uses_goal_distance_and_preserves_yaw(boundary,distance,sp
     state.session.begin((distance,0.),1)
     state.sequence.begin((distance,0.),1.,concurrent_yaw=True)
     state.session.accept(2,np.array([[0.,0.],[.01,-.01]]),10.)
-    state.last_translation = (.20/math.sqrt(2),-.20/math.sqrt(2))
+    state.last_translation = (.15/math.sqrt(2),-.15/math.sqrt(2))
     LocalPlanner.tick(state)
     cmd=commands[-1]
     magnitude=math.hypot(cmd.linear.x,cmd.linear.y)
     assert magnitude == pytest.approx(speed) and magnitude <= speed
-    assert cmd.angular.z == pytest.approx(.10)
+    assert cmd.angular.z == pytest.approx(.20)
 
 
 def test_all_filtered_returns_survive_projection_even_at_same_bearing():
     from local_planner_core import obstacle_points
-    xyz=np.array([[.8,0.,.1],[1.,0.,.6],[1.2,0.,1.6],
+    xyz=np.array([[.8,0.,.2],[1.,0.,.6],[1.2,0.,1.6],
                   [1.,0.,0.],[1.,0.,2.],[.1,0.,.5],[np.nan,0.,1.]])
     np.testing.assert_allclose(obstacle_points(xyz,np.eye(4)),[[.8,0.],[1.,0.],[1.2,0.]])
 
@@ -216,6 +346,23 @@ def test_unreachable_requires_three_seconds_without_xy_or_yaw_progress(excursion
                     (3., excursion), (4., excursion)]:
         assert not session.stalled_at_obstacle(pose, t, 2.)
     assert session.stalled_at_obstacle(excursion, 5., 2.)
+
+
+@pytest.mark.parametrize('clear_reason', ['C++ MPC tracking', 'waiting: C++ MPC result'])
+def test_waypoint_abort_requires_uninterrupted_blockage(clear_reason):
+    from local_planner_core import PathSession
+    session = PathSession()
+    pose = (0., 0., 0.)
+    session.reason = 'blocked: front collision envelope'
+    for t in (0., 1., 2.):
+        assert not session.stalled_at_obstacle(pose, t, 1.)
+    # A clear planner tick can arrive before the next odometry sample.
+    session.reason = clear_reason
+    assert not session.stalled_at_obstacle(pose, 2., 1.)
+    session.reason = 'blocked: front collision envelope'
+    for t in (2.5, 3., 4., 5., 5.49):
+        assert not session.stalled_at_obstacle(pose, t, 1.)
+    assert session.stalled_at_obstacle(pose, 5.5, 1.)
 
 
 def test_blocked_yaw_wrap_and_repeated_odometry():

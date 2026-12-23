@@ -10,6 +10,9 @@
 # Requalify this convention after driver/calibration changes. Never substitute
 # the physical rear mount here: that would transform the cloud twice.
 rear_cloud_coordinates: front_lidar
+# Origin of the rear LiDAR in front-LiDAR coordinates, from the SDK's
+# rear_nominal_extrinsics.json, rear_lidar_to_cloud.T_m. Relative rotation is yaw only.
+rear_lidar_origin_in_cloud_m: [-0.007071122746865514, -0.4928828413410016, 0.084]
 base_from_front_lidar:
   xyz: [0.17393, 0.16893, 0.170397]
   xyzw: [0, 0, -0.3826834, 0.9238796]

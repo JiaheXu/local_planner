@@ -17,13 +17,16 @@ def test_front_mount_uses_model_translation_and_minus_45_degree_yaw():
     np.testing.assert_allclose(mount[:3, 0], [2**-.5, -2**-.5, 0], atol=1e-7)
 
 
-def test_cloud_transform_filters_floor_and_retains_low_obstacle():
+@pytest.mark.parametrize('fused', [False, True])
+def test_cloud_transform_filters_inclusive_chassis_height_band(fused):
     from local_planner_core import obstacle_points
     mount = np.eye(4)
     mount[:3, 3] = [.2, .1, .2]
-    points = np.array([[1., 0., -.2], [1., 0., -.1], [1., 0., 2.], [np.nan, 0., 0.]])
-    result = obstacle_points(points, mount)
-    np.testing.assert_allclose(result, [[1.2, .1]])
+    # The mount adds 20 cm. Distinct XY values identify which returns survive.
+    points = np.array([[2., 0., -.001], [2.1, 0., 0.], [2.2, 0., 1.6],
+                       [2.3, 0., 1.601], [np.nan, 0., 0.]])
+    result = obstacle_points(points, mount, filter_steep_returns=fused)
+    np.testing.assert_allclose(result, [[2.3, .1], [2.4, .1]])
     with pytest.raises(ValueError):
         obstacle_points(np.zeros((0, 3)), mount)
 
@@ -43,13 +46,13 @@ def test_relative_goal_and_path_following_at_nonzero_map_pose():
     path = world_path(np.array([[0., 0.], [.2, 0.], [.5, 0.]]), pose)
     np.testing.assert_allclose(path[-1], [3., -1.5])
     vx, wz, arrived = follow((3., -1.), pose, path)
-    assert vx == .20 and abs(wz) < 1e-10 and not arrived
+    assert vx == .15 and abs(wz) < 1e-10 and not arrived
 
 
 def test_arrival_uses_actual_goal_not_short_local_path_endpoint():
     from local_planner_core import follow
     path = np.array([[0., 0.], [.1, 0.]])
-    assert follow((.2, 0.), (0., 0., 0.), path)[0] == .10
+    assert follow((.2, 0.), (0., 0., 0.), path)[0] == .15
     assert follow((.2, 0.), (.169, 0., 0.), path)[2] is False
     assert follow((.2, 0.), (.171, 0., 0.), path) == (0., 0., True)
 
@@ -57,7 +60,7 @@ def test_arrival_uses_actual_goal_not_short_local_path_endpoint():
 def test_turning_slows_translation_and_caps_yaw():
     from local_planner_core import follow
     vx, wz, arrived = follow((0., 1.), (0., 0., 0.), np.array([[0., 0.], [0., .3]]))
-    assert vx == 0. and wz == .1 and not arrived
+    assert vx == 0. and wz == .2 and not arrived
 
 
 @pytest.mark.parametrize('obstacle', [[.35, 0.], [.2, .2], [.1, -.3]])
@@ -140,7 +143,7 @@ def test_direct_mpc_sequence_translates_without_initial_rotation(goal):
     sequence.begin(goal, .5, face_goal=False)
     assert sequence.phase == 'drive'
     assert sequence.update((0., 0., 0.)) == ('drive', 0., False)
-    assert sequence.update((*goal, 0.)) == ('rotate_to_yaw', .1, False)
+    assert sequence.update((*goal, 0.)) == ('rotate_to_yaw', .2, False)
     assert sequence.update((*goal, .5)) == ('done', 0., True)
 
 
@@ -156,7 +159,7 @@ def test_direct_mpc_position_drift_returns_to_translation_without_turn():
     from local_planner_core import GoalSequence
     sequence = GoalSequence()
     sequence.begin((0., 0.), .5, face_goal=False)
-    assert sequence.update((0., 0., 0.)) == ('rotate_to_yaw', .1, False)
+    assert sequence.update((0., 0., 0.)) == ('rotate_to_yaw', .2, False)
     assert sequence.update((.05, 0., 0.)) == ('drive', 0., False)
     assert sequence.update((.05, 0., 0.)) == ('drive', 0., False)
 
@@ -166,9 +169,9 @@ def test_goal_sequence_faces_goal_drives_then_aligns_final_yaw():
     sequence = GoalSequence()
     sequence.begin((0., 1.), -.5)
     phase, wz, done = sequence.update((0., 0., 0.))
-    assert (phase, wz, done) == ('rotate_to_goal', .1, False)
+    assert (phase, wz, done) == ('rotate_to_goal', .2, False)
     assert sequence.update((0., 0., math.pi / 2)) == ('drive', 0., False)
-    assert sequence.update((0., .98, math.pi / 2)) == ('rotate_to_yaw', -.1, False)
+    assert sequence.update((0., .98, math.pi / 2)) == ('rotate_to_yaw', -.2, False)
     assert sequence.update((0., .98, -.48)) == ('done', 0., True)
 
 
@@ -177,17 +180,19 @@ def test_rotation_goal_behind_and_shortest_yaw_wrap():
     sequence = GoalSequence()
     sequence.begin((-1., 0.), -math.pi + .02)
     phase, wz, done = sequence.update((0., 0., 0.))
-    assert phase == 'rotate_to_goal' and abs(wz) == .1 and not done
+    assert phase == 'rotate_to_goal' and abs(wz) == .2 and not done
     assert sequence.update((0., 0., math.pi)) == ('drive', 0., False)
-    # Across ±pi, final yaw error is 0.04 rad, not almost a full revolution.
-    assert sequence.update((-.98, 0., math.pi - .02)) == ('done', 0., True)
+    # Across ±pi, turn the short remaining 0.04 rad until within 2 degrees.
+    phase, wz, done = sequence.update((-.98, 0., math.pi - .02))
+    assert phase == 'rotate_to_yaw' and wz == pytest.approx(.04) and not done
+    assert sequence.update((-.98, 0., math.pi - .01)) == ('done', 0., True)
 
 
 def test_rotation_only_goal_and_position_drift_restart_approach():
     from local_planner_core import GoalSequence
     sequence = GoalSequence()
     sequence.begin((1., 2.), .5)
-    assert sequence.update((1., 2., 0.)) == ('rotate_to_yaw', .1, False)
+    assert sequence.update((1., 2., 0.)) == ('rotate_to_yaw', .2, False)
     phase, wz, done = sequence.update((.9, 2., .5))
     assert phase == 'rotate_to_goal' and not done
     assert sequence.update((.9, 2., 0.)) == ('drive', 0., False)

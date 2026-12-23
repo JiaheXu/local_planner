@@ -1,5 +1,6 @@
 #pragma once
 
+#include "local_planner/speed_limits.hpp"
 #include <Eigen/Geometry>
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
@@ -70,7 +71,7 @@ inline Path obstacles(const sensor_msgs::msg::PointCloud2 &cloud, const Mount &m
       usable = true;
       p = mount*p;
       double distance = p.head<2>().norm();
-      if (p.z()>=.03 && p.z()<=1.8 && distance>=.30 && distance<=4.) result.emplace_back(p.head<2>());
+      if (p.z()>=.20 && p.z()<=1.80 && distance>=.40 && distance<=4.) result.emplace_back(p.head<2>());
     }
   }
   if (!usable) throw std::invalid_argument("cloud contains no usable sensor returns");
@@ -250,7 +251,8 @@ struct GoalSequence {
     if (!near && two_way && std::cos(desired-pose.z())<0.) desired+=M_PI;
     double error=std::atan2(std::sin(desired-pose.z()),std::cos(desired-pose.z()));
     if (std::abs(error)<=.05) { phase=near ? "done" : "drive"; return {0,near}; }
-    return {std::max(-.1,std::min(.1,error)),false};
+    const double cap=local_planner::yaw_speed_limit(error);
+    return {std::max(-cap,std::min(cap,error)),false};
   }
 };
 struct PathSession {
@@ -293,8 +295,9 @@ inline Point follow(const Point &goal,const Pose &pose,const Path &path,bool two
   double angle=std::atan2(local.y(),local.x());
   const bool reverse=two_way && local.x()<0.;
   if(reverse) angle=std::atan2(-local.y(),-local.x());
-  const double speed=remaining<=.20 ? .10 : .20;
+  const double speed=local_planner::speed_limit(remaining);
+  const double angular_cap=local_planner::yaw_speed_limit(angle);
   return Point(std::abs(angle)<=.35 && local.squaredNorm()>1e-24 ? (reverse ? -speed : speed) : 0.,
-               std::max(-.1,std::min(.1,angle)));
+               std::max(-angular_cap,std::min(angular_cap,angle)));
 }
 }  // namespace astribot

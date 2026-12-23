@@ -12,6 +12,7 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile
 from rclpy.signals import SignalHandlerOptions
 from geometry_msgs.msg import PoseStamped, Twist
+from callback_guard import ErrorReporter, spin_once as guarded_spin_once
 from nav_msgs.msg import Path
 from std_msgs.msg import Empty, String
 from std_srvs.srv import SetBool
@@ -107,8 +108,12 @@ class BasicBridge:
         self.command.publish(Twist())
 
     def spin_once(self):
+        if getattr(self, 'guard', None) is None:
+            self.guard = ErrorReporter(self.output.get_logger(), 'Orin basic relay')
         for executor in self.executors:
-            executor.spin_once(timeout_sec=.002)
+            # A callback error stops the base and the relay keeps serving.
+            guarded_spin_once(lambda: executor.spin_once(timeout_sec=.002), self.guard,
+                              lambda _reason: self.command.publish(Twist()))
         now = time.monotonic()
         idle = (now-self.planner_received <= .5 and self.planner.get('dispatch') is True
                 and self.planner.get('active') is False and self.unique()

@@ -12,3 +12,5 @@ geometry_msgs/Point[] obstacles
 bool plan_yaw
 float64 goal_yaw
 float64 previous_yaw_rate
+# Recorded-route mode keeps the XY reference on the route and slows near obstacles.
+bool follow_waypoint_route

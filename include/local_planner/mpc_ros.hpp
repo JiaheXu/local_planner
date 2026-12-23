@@ -26,7 +26,10 @@ class MpcRos {
     cost.margin=node_->declare_parameter<double>("route_obstacle_margin_m",cost.margin,startup_only);
     cost.weight=node_->declare_parameter<double>("route_obstacle_cost_weight",cost.weight,startup_only);
     const auto steps=node_->declare_parameter<int64_t>("mpc_prediction_steps",20,startup_only);
-    cloud_pose_solver_.reset(new CloudPoseMpc(.04,clearance,cost,steps));
+    GoalTolerance defaults;
+    const auto position=node_->declare_parameter<double>("goal_position_tolerance_m",defaults.position,startup_only);
+    const auto yaw=node_->declare_parameter<double>("goal_yaw_tolerance_rad",defaults.yaw,startup_only);
+    cloud_pose_solver_.reset(new CloudPoseMpc(.04,clearance,cost,steps,{position,yaw}));
     RCLCPP_INFO(node_->get_logger(), "Pose MPC horizon: %d steps at 0.1 s (%.1f s)",
                 static_cast<int>(steps), .1*steps);
     result_=node_->create_publisher<msg::MpcResult>("/mpc_result", 1);
@@ -62,7 +65,8 @@ class MpcRos {
         points.emplace_back(p.x,p.y);
       }
       auto solved=cloud_pose_solver_->solve({request.goal.x,request.goal.y},request.goal_yaw,points,
-                                    {request.previous_velocity.x,request.previous_velocity.y},request.previous_yaw_rate,started);
+                                    {request.previous_velocity.x,request.previous_velocity.y},request.previous_yaw_rate,
+                                    started,request.follow_waypoint_route);
       response.success=solved.success;response.blocked=solved.blocked;response.error=solved.error;response.solve_ms=solved.solve_ms;
       response.command.linear.x=solved.velocity.x();response.command.linear.y=solved.velocity.y();
       response.command.angular.z=solved.yaw_rate;response.path.header=request.header;
